@@ -129,8 +129,8 @@ fn used_words_for(null: u32) -> usize {
 
 /// Live-switchable sampled-slot eviction mode (`VICTORY_SAMPLED_EVICT`):
 /// - `0` (`"0"` / `"off"`): disabled
-/// - `1` (`""` / `"auto"`): enabled automatically on `<= 10 GiB` VRAM cards
-///   (with 25 s idle window + `>= 256 KiB` size guard to avoid foliage flicker)
+/// - `1` (`""` / `"auto"`): enabled automatically on `<= 12 GiB` VRAM cards
+///   (with 25 s idle window + `>= 64 KiB` size guard to avoid foliage flicker)
 /// - `2` (`"1"` / `"on"`): enabled on all GPUs
 static EVICT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
@@ -170,11 +170,12 @@ pub(crate) fn evict_on() -> bool {
         0 => false,
         2 => true,
         _ => {
-            // AUTO: enable on <= 10 GiB VRAM GPUs (e.g. 8 GB RTX 4060 Ti / 4060 / 3070)
-            // where 1.5-2.0 GB of unsampled bindless textures cause PCIe thrash & 12 FPS.
+            // AUTO: enable on <= 12 GiB VRAM GPUs (e.g. 8 GB RTX 4060 Ti / 4060 / 3070
+            // and 12 GB RTX 4070 / 3060) where 1.5-2.0 GB of unsampled bindless textures
+            // otherwise cause PCIe thrash and <2-minute VRAM exhaustion in Series X.
             crate::host::host()
                 .and_then(|h| h.video_memory())
-                .is_some_and(|[budget, ..]| budget <= (10u64 << 30))
+                .is_some_and(|[budget, ..]| budget <= (12u64 << 30))
         }
     }
 }

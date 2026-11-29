@@ -287,6 +287,18 @@ pub fn off_the_frames_cores() -> usize {
     }
 }
 
+/// Whether host physical/commit memory is currently under pressure (`residency::pressured()`).
+pub fn host_memory_pressured() -> bool {
+    #[cfg(windows)]
+    {
+        residency::pressured()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()

@@ -364,10 +364,31 @@ extern "system" fn enumerate(
     S_OK
 }
 
-/// The user's locale (BCP-47, as "en-US"): the host user's.
-// shortcut: the console picks the one of the package's languages that best
-// matches the user's; the package's languages are not known here.
+/// Resolves an explicit `VICTORY_LOCALE` override (if set and not `"auto"`),
+/// returning `None` when the host OS locale should be used.
+fn parse_locale_override(raw: Option<&str>) -> Option<String> {
+    let val = raw?.trim();
+    if val.is_empty() || val.eq_ignore_ascii_case("auto") || val.eq_ignore_ascii_case("system") {
+        return None;
+    }
+    // Accept standard BCP-47 tags (e.g. "pt-BR", "en-US", "es-MX", "zh-Hans-CN").
+    if val.len() <= 32 && val.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        Some(val.replace('_', "-"))
+    } else {
+        None
+    }
+}
+
+/// The user's locale (BCP-47, as `"en-US"` or `"pt-BR"`): uses `VICTORY_LOCALE`
+/// (or `VICTORY_LANGUAGE`) when explicitly configured in the launcher / F1 menu,
+/// otherwise auto-detects the host Windows user locale.
 pub fn user_locale() -> String {
+    let env_val = std::env::var("VICTORY_LOCALE")
+        .ok()
+        .or_else(|| std::env::var("VICTORY_LANGUAGE").ok());
+    if let Some(custom) = parse_locale_override(env_val.as_deref()) {
+        return custom;
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
@@ -554,6 +575,12 @@ mod tests {
         assert_eq!(name, user_locale());
         let mut small = [0u8; 1];
         assert_eq!(locale(this, 1, small.as_mut_ptr()), xasync::E_NOT_SUFFICIENT_BUFFER);
+        assert_eq!(parse_locale_override(None), None);
+        assert_eq!(parse_locale_override(Some("")), None);
+        assert_eq!(parse_locale_override(Some("auto")), None);
+        assert_eq!(parse_locale_override(Some("pt-BR")), Some("pt-BR".into()));
+        assert_eq!(parse_locale_override(Some("es_MX")), Some("es-MX".into()));
+        assert_eq!(parse_locale_override(Some("bad locale!")), None);
 
         let ours = format!("{}\0", identifier());
         type Kind = extern "system" fn(This, *const c_char, *mut u32) -> HRESULT;

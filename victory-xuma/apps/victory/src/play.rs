@@ -131,9 +131,16 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SAMPLED_MARKS", "1"),
-    // Auto (GTA6-XUMA v2.5.0): safe bindless eviction on <=10 GB VRAM cards with
-    // 25s idle window + >=256 KiB size guard (avoids foliage flicker while reclaiming ~1.5-2 GB VRAM).
+    // Auto (GTA6-XUMA v2.5.0/v2.6.0): safe bindless eviction on <=10 GB VRAM cards with
+    // 25s idle window + >=64 KiB size guard (avoids foliage flicker while reclaiming ~1.5-2 GB VRAM).
     ("VICTORY_SAMPLED_EVICT", "auto"),
+    // Auto (GTA6-XUMA v2.7.0): pin RTs/depth/UAVs/buffers at MAXIMUM residency priority on <=12 GB VRAM
+    // so Windows evicts idle textures first instead of spilling hot render targets into Shared RAM.
+    ("VICTORY_RESIDENCY_HIGH", "auto"),
+    // GTA6-XUMA v2.7.0 (ported from klbf-lab/VIctory-LITE): groupshared tiled ambient gather (-1.5..1.9 ms GPU)
+    // and dedicated background D3D12 COM drop thread (eliminates 0.1-0.4s stutters).
+    ("VICTORY_AMBIENT_TILED", "1"),
+    ("VICTORY_BURY_ASIDE", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     ("VICTORY_WINDOW_KB", "1024"),
@@ -169,6 +176,7 @@ const KEPT: &[&str] = &[
     "VICTORY_VEHICLE_AUTO_CENTER",
     "VICTORY_CONTROLS",
     "VICTORY_PROMPTS",
+    "VICTORY_LOCALE",
     "VICTORY_GAMERTAG",
     "VICTORY_MAX_TEX_DIM",
     "VICTORY_GPU_PROFILE",

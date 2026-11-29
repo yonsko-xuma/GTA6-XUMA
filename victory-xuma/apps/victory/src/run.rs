@@ -761,6 +761,13 @@ pub fn run(
             }
         }
     }
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // Optional shadow-map cap and geometry LOD/cull overrides (off unless explicitly set).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::quality::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

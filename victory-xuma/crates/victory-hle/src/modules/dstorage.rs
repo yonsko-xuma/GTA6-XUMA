@@ -202,7 +202,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone() };
+    let id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+    let file = File { id, files, path, name: kept.clone() };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -398,7 +399,10 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
 struct File {
+    id: u64,
     files: Files,
     /// The path the title opened it by, for what is said of a request of
     /// it that fails ([`source_path`]).
@@ -2099,6 +2103,201 @@ extern "system" fn query1(this: QueueRef, out: *mut u8) {
     }
 }
 
+/// Decoded results of file-backed decompression requests kept in RAM to avoid
+/// repeated BCPack/zlib decodes during camera turns (`VICTORY_DSTORAGE_CACHE_MB`,
+/// also reads `KLBF_DSTORAGE_CACHE_MB`).
+/// Auto budget: `0` on `< 24 GiB` RAM (protects 16 GB PCs from OOM), `512 MiB` on
+/// `24..40 GiB` RAM, `1024 MiB` on `>= 40 GiB` RAM; immediately dropped whenever
+/// `victory_gpu::host_memory_pressured()` or free physical RAM drops below `2.5 GiB`.
+mod decoded {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// File id, offset, source size, destination size, options.
+    pub(super) type Key = (u64, u64, u32, u32, u64);
+
+    #[derive(Default)]
+    pub(super) struct Cache {
+        young: HashMap<Key, Arc<[u8]>>,
+        old: HashMap<Key, Arc<[u8]>>,
+        young_bytes: usize,
+    }
+
+    impl Cache {
+        pub(super) fn get(&mut self, key: &Key, budget: usize) -> Option<Arc<[u8]>> {
+            if let Some(b) = self.young.get(key) {
+                return Some(b.clone());
+            }
+            let b = self.old.remove(key)?;
+            self.young_bytes += b.len();
+            self.young.insert(*key, b.clone());
+            self.roll(budget);
+            Some(b)
+        }
+
+        pub(super) fn put(&mut self, key: Key, bytes: &[u8], budget: usize) {
+            if self.young.contains_key(&key) {
+                return;
+            }
+            self.young_bytes += bytes.len();
+            self.young.insert(key, Arc::from(bytes));
+            self.roll(budget);
+        }
+
+        fn roll(&mut self, budget: usize) {
+            if self.young_bytes >= budget / 2 {
+                self.old = std::mem::take(&mut self.young);
+                self.young_bytes = 0;
+            }
+        }
+    }
+
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+    pub(super) fn default_mb(total_mb: u64) -> usize {
+        if total_mb < 24 * 1024 {
+            0
+        } else if total_mb < 40 * 1024 {
+            512
+        } else {
+            1024
+        }
+    }
+
+    fn low_physical_ram() -> bool {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+            static LAST_MS: AtomicU64 = AtomicU64::new(0);
+            static LOW: AtomicBool = AtomicBool::new(false);
+            static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+            let now_ms = ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+            let prev = LAST_MS.load(Relaxed);
+            if now_ms.saturating_sub(prev) >= 1000
+                && LAST_MS.compare_exchange(prev, now_ms, Relaxed, Relaxed).is_ok()
+            {
+                use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+                // SAFETY: plain POD struct with `dwLength` initialized.
+                let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+                m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+                // SAFETY: sized MEMORYSTATUSEX pointer.
+                let is_low = unsafe { GlobalMemoryStatusEx(&mut m) } != 0
+                    && m.ullAvailPhys < (2560u64 << 20);
+                LOW.store(is_low, Relaxed);
+            }
+            LOW.load(Relaxed)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn budget() -> usize {
+        static MB: OnceLock<usize> = OnceLock::new();
+        *MB.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_CACHE_MB")
+                .or_else(|_| std::env::var("KLBF_DSTORAGE_CACHE_MB"))
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_else(|| {
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+                        // SAFETY: plain POD struct with `dwLength` initialized.
+                        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+                        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+                        // SAFETY: sized MEMORYSTATUSEX pointer.
+                        let total = if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+                            m.ullTotalPhys >> 20
+                        } else {
+                            0
+                        };
+                        default_mb(total)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        0
+                    }
+                })
+        }) << 20
+    }
+
+    pub(super) fn key(r: &super::Request) -> Option<Key> {
+        let b = budget();
+        if b == 0 || r.options & super::MEMORY_SOURCE != 0 || r.options & (super::ZLIB | super::BCPACK) == 0 {
+            return None;
+        }
+        if r.destination_size as usize > b / 32 || r.source.is_null() {
+            return None;
+        }
+        // SAFETY: file object created by `open_file`; title keeps it open while requests run.
+        let id = unsafe { &*r.source.cast::<super::Instance<super::File>>() }.state.id;
+        Some((id, r.offset, r.source_size, r.destination_size, r.options))
+    }
+
+    pub(super) fn get(key: &Key) -> Option<Arc<[u8]>> {
+        let b = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.get(key, budget());
+        if b.is_some() {
+            count(true);
+        }
+        b
+    }
+
+    pub(super) fn put(key: Key, bytes: &[u8]) {
+        count(false);
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if victory_gpu::host_memory_pressured() || low_physical_ram() {
+            if cache.take().is_some() {
+                tracing::info!("dstorage decoded cache released: host RAM headroom is low (VICTORY_DSTORAGE_CACHE_MB)");
+            }
+            return;
+        }
+        cache.get_or_insert_with(Cache::default).put(key, bytes, budget());
+    }
+
+    fn count(hit: bool) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        N[usize::from(hit)].fetch_add(1, Relaxed);
+        if let Ok(mut last) = LAST.try_lock() {
+            let since = *last.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed().as_secs() >= 10 {
+                let s = since.elapsed().as_secs_f64();
+                *last = Some(std::time::Instant::now());
+                let (miss, hit) = (N[0].swap(0, Relaxed), N[1].swap(0, Relaxed));
+                if hit > 0 || miss > 0 {
+                    tracing::info!(
+                        "dstorage decoded cache (VICTORY_DSTORAGE_CACHE_MB): {:.0}/s hits, {:.0}/s decoded",
+                        hit as f64 / s,
+                        miss as f64 / s
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn two_generations_and_ram_tiers() {
+        let k = |n| (1, n, 10, 4, 1);
+        let mut c = Cache::default();
+        c.put(k(0), &[1; 4], 16);
+        assert_eq!(&*c.get(&k(0), 16).unwrap(), &[1; 4]);
+        c.put(k(1), &[2; 4], 16);
+        assert!(c.young.is_empty() && c.old.len() == 2);
+        assert_eq!(&*c.get(&k(1), 16).unwrap(), &[2; 4]);
+        assert!(c.young.contains_key(&k(1)) && !c.old.contains_key(&k(1)));
+        c.put(k(2), &[3; 4], 16);
+        assert!(c.get(&k(0), 16).is_none());
+        assert!(c.get(&k(1), 16).is_some() && c.get(&k(2), 16).is_some());
+        assert_eq!(default_mb(16 * 1024), 0);
+        assert_eq!(default_mb(32 * 1024), 512);
+        assert_eq!(default_mb(64 * 1024), 1024);
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -2133,6 +2332,17 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    let key = decoded::key(request);
+    if let Some(key) = key
+        && let Some(bytes) = decoded::get(&key)
+        && bytes.len() == size
+    {
+        return into_destination(request, size, |out| {
+            out.copy_from_slice(&bytes);
+            Ok(size)
+        })
+        .map_err(|hr| fail(hr, "copying from cache"));
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
@@ -2144,11 +2354,17 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        }?;
+        if let Some(key) = key && n == size {
+            decoded::put(key, out);
+        }
+        Ok(n)
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),

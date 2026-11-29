@@ -1,6 +1,6 @@
 # GTA6-XUMA
 
-Launcher moderno estilo Steam, SDK de gerenciamento de memória **XUMA Stage 8** e runtime **VIctory-XUMA (base 29.01)** para otimização de carregamento de texturas, controle de VRAM/RAM, controles multi-plataforma e atualizações automáticas.
+Launcher moderno estilo Steam, SDK de gerenciamento de memória **XUMA Stage 8** e runtime **VIctory-XUMA (base 29.03)** para otimização de carregamento de texturas, controle de VRAM/RAM, Hardware VRS Tier 2, seleção automática de idioma, controles multi-plataforma e atualizações automáticas.
 
 > **Aviso importante:** Este repositório **não contém nenhum arquivo do jogo** (`game_scarlett_master.exe`, arquivos `.rpf` ou assets proprietários). Cada usuário deve apontar o launcher para a própria cópia local.
 
@@ -23,12 +23,15 @@ O **XUMA Stage 8 SDK** (`xuma/` — C++20, licença MIT, 100% clean-room) atua c
 ## Principais Recursos
 
 ### 1. Launcher Gráfico (`GTA6-XUMA.exe` — WPF, Licença MIT)
-- **Analisador de Hardware Real (64-bit VRAM + RAM + CPU + GPU)**: recomenda automaticamente o perfil ideal para cada PC:
-  - `8 GB VRAM + 16 GB RAM` → Series S 720p + FG 2X Leve (`EVICT 75%`, `ROOM 72%`, mínimo 720p sem artefatos)
-  - `8 GB VRAM + 32 GB RAM` → Series S 720p Quality + FG 2X (`EVICT 80%`, `ROOM 78%`)
-  - `10–12 GB VRAM` → Series X 1080p→1440p + FG 2X (`EVICT 85%`, `ROOM 82%`)
-  - `16 GB+ VRAM Ultra` → Series X 1440p Quality + FG 2X (`EVICT 90%`, `ROOM 88%`)
+- **Analisador de Hardware Real (64-bit VRAM + RAM + Pagefile + CPU + GPU)**: recomenda automaticamente o perfil ideal para cada PC (e alerta se o Pagefile estiver baixo):
+  - `8 GB VRAM + 16 GB RAM` → Series S 720p + VRS 2x1 + Shadow 1024 + FG 2X (`EVICT 74% < ROOM 78%`, 2 workers)
+  - `10–12 GB+ VRAM + 16 GB RAM` → Series S 720p Quality + FG 2X (`EVICT 76% < ROOM 82%`, 2 workers)
+  - `8 GB VRAM + 32 GB RAM` → Series S 720p + VRS 2x1 + Shadow 1024 + FG 2X (`EVICT 74% < ROOM 80%`)
+  - `10–12 GB VRAM` → Series X 1080p→1440p + FG 2X (`EVICT 76% < ROOM 84%`, Smart Evict 12 GB + Residency Pin)
+  - `16 GB+ VRAM Ultra` → Series X 1440p Quality + FG 2X (`EVICT 84% < ROOM 88%`)
   - `Personalizado (Custom)` → preserva integralmente os ajustes feitos no menu `F1`.
+- **Idioma Automático do Sistema + Seletor de Idioma do Jogo (`VICTORY_LOCALE`)**:
+  - Detecta automaticamente o idioma do Windows (`PT-BR / EN-US / ES`) para a interface do Launcher e para o jogo, além de permitir selecionar manualmente entre 13 idiomas no Launcher ou no menu `F1`.
 - **Controles Automáticos ou Manuais + Layout na Tela (HUD)**:
   - Suporte a **Teclado + Mouse**, **Xbox (XInput)**, **PlayStation (PS4/PS5 DualShock/DualSense)**, **Nintendo (Switch Pro/Joy-Con)** e **Controle Genérico USB**, com troca de ícones no HUD.
 - **Pré-Inicializador (Warm-Up) com checagem real de espaço em disco**:
@@ -50,7 +53,7 @@ O **XUMA Stage 8 SDK** (`xuma/` — C++20, licença MIT, 100% clean-room) atua c
 | :--- | :--- | :--- |
 | `launcher/` | Launcher WPF (`GTA6-XUMA.exe`), script de build e empacotador de Releases | **MIT** |
 | `xuma/` | SDK C++20 XUMA Stage 8 (`xuma.dll`) — implementação clean-room | **MIT** |
-| `victory-xuma/` | Fork otimizado do engine VIctory-NVIDIA (`victory-xuma.exe`, base 29.01) | **GPL-3.0** |
+| `victory-xuma/` | Fork otimizado do engine VIctory-NVIDIA (`victory-xuma.exe`, base 29.03) | **GPL-3.0** |
 
 ---
 

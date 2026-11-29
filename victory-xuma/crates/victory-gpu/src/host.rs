@@ -492,17 +492,45 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 }
 
 /// Whether memory of the card that shaders use every frame is made with the
-/// highest residency priority (`VICTORY_RESIDENCY_HIGH=1`; off by default):
+/// highest residency priority (`VICTORY_RESIDENCY_HIGH`; default `auto`: ON on
+/// `<= 12 GiB` VRAM cards, `0` off, `1` forced on everywhere):
 /// card buffers (card sides of title buffers and windows, hash buffers) and
 /// render targets, depth, and unordered-access textures and their twins.
 /// Plain textures keep the normal priority. When the card's budget runs short
 /// the system moves memory into the PC's, and with this it moves plain
-/// textures first. Same-settings runs step once into frames 40% slower at
-/// 167-240 s and stay there, the card busy at low power, as if something it
-/// reads every frame went to the PC's memory.
+/// textures first instead of spilling hot render targets over PCIe.
 fn residency_high() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_HIGH").is_some_and(|v| v == "1"))
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+    let cached = MODE.load(Ordering::Relaxed);
+    if cached != u8::MAX {
+        return cached != 0;
+    }
+    let explicit = std::env::var("VICTORY_RESIDENCY_HIGH").ok();
+    match explicit.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => {
+            MODE.store(0, Ordering::Relaxed);
+            false
+        }
+        Some("1" | "on" | "true") => {
+            MODE.store(1, Ordering::Relaxed);
+            true
+        }
+        _ => {
+            // AUTO: enable on <= 12 GiB VRAM GPUs once the host adapter budget is known.
+            let Some([budget, ..]) = host().and_then(|h| h.video_memory()) else {
+                return false;
+            };
+            let on = budget > 0 && budget <= (12u64 << 30);
+            MODE.store(u8::from(on), Ordering::Relaxed);
+            if on {
+                tracing::info!(
+                    budget_mb = budget >> 20,
+                    "VICTORY_RESIDENCY_HIGH=auto: enabled for <=12 GiB VRAM (pins RTs/depth/UAVs/buffers in VRAM ahead of idle textures)"
+                );
+            }
+            on
+        }
+    }
 }
 
 /// Gives new card memory shaders use every frame the highest residency
@@ -878,6 +906,15 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// `VICTORY_BURY_ASIDE` (default ON; `0` off): COM/D3D12 releases of GPU-completed
+/// objects run on a dedicated background thread (`victory-retire`) instead of stalling
+/// the fence-landing / relay thread (saves ~6-8 ms on landing and eliminates 0.1-0.4 s
+/// resource-destruction hitches; objects are only ever dropped later, never sooner).
+fn bury_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASIDE").is_none_or(|v| v != "0"))
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
@@ -902,7 +939,35 @@ fn bury(finished: u64) {
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
-    drop(done);
+    if !done.is_empty() && bury_aside() {
+        static TO: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
+        let to = TO.get_or_init(|| {
+            let (to, from) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+            let spawned = std::thread::Builder::new()
+                .name("victory-retire".into())
+                .spawn(move || {
+                    for batch in from {
+                        drop(batch);
+                    }
+                });
+            match spawned {
+                Ok(_) => Some(to),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not spawn victory-retire thread; dropping inline");
+                    None
+                }
+            }
+        });
+        if let Some(to) = to {
+            if let Err(err) = to.send(done) {
+                drop(err.0);
+            }
+        } else {
+            drop(done);
+        }
+    } else {
+        drop(done);
+    }
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {

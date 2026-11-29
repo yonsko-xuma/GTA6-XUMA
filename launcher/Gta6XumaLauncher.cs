@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -25,12 +26,128 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.6.0";
+        public const string Version = "2.7.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
         public const double WarmupQuickRequiredGb = 2.0;
         public const double WarmupFullRequiredGb = 10.0;
+    }
+
+    public static class LocaleHelper
+    {
+        public struct LocaleChoice
+        {
+            public string Value;
+            public string Label;
+            public string ShortLabel;
+            public LocaleChoice(string value, string label, string shortLabel)
+            {
+                Value = value;
+                Label = label;
+                ShortLabel = shortLabel;
+            }
+        }
+
+        public static string ActiveUiLang = DetectSystemUiLang();
+
+        public static string SystemLocaleTag()
+        {
+            try
+            {
+                string name = CultureInfo.CurrentUICulture.Name;
+                if (!string.IsNullOrWhiteSpace(name)) return name;
+            }
+            catch { }
+            return "en-US";
+        }
+
+        public static string DetectSystemUiLang()
+        {
+            try
+            {
+                string iso = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.ToLowerInvariant();
+                if (iso == "pt") return "pt";
+                if (iso == "es") return "es";
+            }
+            catch { }
+            return "en";
+        }
+
+        public static void ApplyUiLang(string configured)
+        {
+            string c = (configured ?? "").Trim().ToLowerInvariant();
+            if (c.StartsWith("pt")) ActiveUiLang = "pt";
+            else if (c.StartsWith("es")) ActiveUiLang = "es";
+            else if (c.StartsWith("en")) ActiveUiLang = "en";
+            else ActiveUiLang = DetectSystemUiLang();
+        }
+
+        public static string T(string pt, string en, string es)
+        {
+            if (ActiveUiLang == "en") return en;
+            if (ActiveUiLang == "es") return es;
+            return pt;
+        }
+
+        public static LocaleChoice[] UiLangChoices()
+        {
+            string sys = DetectSystemUiLang().ToUpperInvariant();
+            return new[]
+            {
+                new LocaleChoice("", T("Automático (Sistema: " + sys + ")", "Auto (System: " + sys + ")", "Automático (Sistema: " + sys + ")"), "Auto (" + sys + ")"),
+                new LocaleChoice("pt-BR", "Português (Brasil)", "PT-BR"),
+                new LocaleChoice("en-US", "English (US)", "EN-US"),
+                new LocaleChoice("es-ES", "Español", "ES")
+            };
+        }
+
+        public static LocaleChoice[] GameLocaleChoices()
+        {
+            string sysTag = SystemLocaleTag();
+            return new[]
+            {
+                new LocaleChoice("", T("Automático (Sistema: " + sysTag + ")", "Auto (System: " + sysTag + ")", "Automático (Sistema: " + sysTag + ")"), "Auto (" + sysTag + ")"),
+                new LocaleChoice("pt-BR", "Português (Brasil) [pt-BR]", "PT-BR"),
+                new LocaleChoice("en-US", "English (US) [en-US]", "EN-US"),
+                new LocaleChoice("es-ES", "Español (España) [es-ES]", "ES-ES"),
+                new LocaleChoice("es-MX", "Español (México) [es-MX]", "ES-MX"),
+                new LocaleChoice("fr-FR", "Français [fr-FR]", "FR-FR"),
+                new LocaleChoice("de-DE", "Deutsch [de-DE]", "DE-DE"),
+                new LocaleChoice("it-IT", "Italiano [it-IT]", "IT-IT"),
+                new LocaleChoice("pl-PL", "Polski [pl-PL]", "PL-PL"),
+                new LocaleChoice("ru-RU", "Русский [ru-RU]", "RU-RU"),
+                new LocaleChoice("ja-JP", "日本語 [ja-JP]", "JA-JP"),
+                new LocaleChoice("ko-KR", "한국어 [ko-KR]", "KO-KR"),
+                new LocaleChoice("zh-CN", "简体中文 [zh-CN]", "ZH-CN"),
+                new LocaleChoice("zh-TW", "繁體中文 [zh-TW]", "ZH-TW")
+            };
+        }
+
+        public static int IndexOf(LocaleChoice[] list, string val)
+        {
+            string norm = NormalizeLocale(val);
+            for (int i = 0; i < list.Length; i++)
+            {
+                if (string.Equals(list[i].Value, norm, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+            return 0;
+        }
+
+        public static string ShortLabelOf(LocaleChoice[] list, string val)
+        {
+            int idx = IndexOf(list, val);
+            return list[idx].ShortLabel;
+        }
+
+        public static string NormalizeLocale(string raw)
+        {
+            string s = (raw ?? "").Trim().Replace('_', '-');
+            if (s.Length == 0 || s.Equals("auto", StringComparison.OrdinalIgnoreCase) || s.Equals("system", StringComparison.OrdinalIgnoreCase))
+                return "";
+            return s;
+        }
     }
 
     public class HardwareReport
@@ -40,12 +157,14 @@ namespace Gta6XumaLauncher
         public string CpuName = "";
         public int Threads = Environment.ProcessorCount;
         public double RamGb = 16.0;
+        public double PagefileGb = 16.0;
         public string TierLabel = "8 GB VRAM / 32 GB RAM";
         public string RecommendedPresetId = "series-s-720-quality";
         public string RecommendedTitle = "8GB/32GB · Series S 720p Quality + FG 2X";
         public string Reason = "Equilíbrio ideal entre nitidez, VRAM e FPS.";
         public string FgAdvice = "DLSS FG 2X / FSR 3 Auto";
         public bool LowRamWarning = false;
+        public bool LowPagefileWarning = false;
         public bool NeedsFsr3 = false;
     }
 
@@ -167,6 +286,16 @@ namespace Gta6XumaLauncher
                         break;
                     }
                 }
+                using (var searcher = new ManagementObjectSearcher("SELECT TotalVirtualMemorySize, TotalVisibleMemorySize FROM Win32_OperatingSystem"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        double totalVirtKb = Convert.ToDouble(obj["TotalVirtualMemorySize"]);
+                        double totalPhysKb = Convert.ToDouble(obj["TotalVisibleMemorySize"]);
+                        r.PagefileGb = Math.Max(0.0, (totalVirtKb - totalPhysKb) / (1024.0 * 1024.0));
+                        break;
+                    }
+                }
             }
             catch { }
 
@@ -196,41 +325,47 @@ namespace Gta6XumaLauncher
             int vramRounded = (int)Math.Round(r.VramGb);
             int ramRounded = (int)Math.Round(r.RamGb);
             r.LowRamWarning = ramRounded <= 20;
+            r.LowPagefileWarning = r.PagefileGb < 8.0;
 
             if (vramRounded <= 8 && ramRounded <= 20)
             {
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Leve 720p)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-s-720-16gb";
-                r.RecommendedTitle = "8GB VRAM + 16GB RAM · Series S 720p + FG 2X (Leve)";
-                r.Reason = "Mínimo 720p com catchup de texturas ativo, 2 workers de shader (evita crash em 16 GB RAM) e VRAM 75%.";
+                r.RecommendedTitle = "8GB VRAM + 16GB RAM · Series S 720p + VRS 2X1 + FG 2X";
+                r.Reason = "720p + VRS 2x1 + Sombras 1024 + EVICT 74% < ROOM 78% + 2 workers (evita crash em 16 GB RAM).";
             }
             else if (ramRounded <= 20)
             {
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (12GB+ / 16GB RAM)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-s-720-12g-16g";
                 r.RecommendedTitle = "10–12GB+ VRAM + 16GB RAM · Series S 720p Quality + FG 2X";
-                r.Reason = "Aproveita sua folga de VRAM (82% / EVICT 85% / Catchup ON para texturas rápidas) mantendo RAM leve (2 workers) para 16 GB!";
+                r.Reason = "Aproveita sua folga de VRAM (EVICT 76% < ROOM 82% / Catchup ON) mantendo RAM leve (2 workers) para 16 GB!";
             }
             else if (vramRounded >= 16)
             {
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (High-End)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-x-1440-ultra";
                 r.RecommendedTitle = "16GB+ VRAM Ultra · Series X 1440p + FG 2X";
-                r.Reason = "Folga total de VRAM e RAM: 1440p nativo Series X, texturas máximas e EVICT 90%.";
+                r.Reason = "Folga total de VRAM e RAM: 1440p nativo Series X, texturas máximas e EVICT 84% < ROOM 88%.";
             }
             else if (vramRounded >= 10)
             {
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Intermediário-Alto)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-x-1080-1440";
                 r.RecommendedTitle = "10-12GB VRAM · Series X 1080->1440p + FG 2X";
-                r.Reason = "Assets de Series X com render 1080p->1440p, EVICT 85% e ROOM 82%.";
+                r.Reason = "Assets de Series X com Smart Evict 12GB, EVICT 76% < ROOM 84% e Residency Pin (evita queda de FPS!).";
             }
             else
             {
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Recomendado 8GB)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-s-720-quality";
-                r.RecommendedTitle = "8GB/32GB · Series S 720p Quality + FG 2X";
-                r.Reason = "Melhor equilíbrio de nitidez, VRAM (78%) e FPS estável para GPUs de 8 GB com 32 GB RAM.";
+                r.RecommendedTitle = "8GB/32GB · Series S 720p + VRS 2X1 + Shadow 1024 + FG 2X";
+                r.Reason = "Texturas FULL nítidas + VRS 2x1 + Sombras 1024 + Cull 2.0 + EVICT 74% < ROOM 80% para máximo FPS em 8 GB!";
+            }
+
+            if (r.LowPagefileWarning)
+            {
+                r.Reason += string.Format("  ⚠ Pagefile baixo ({0:0.0} GB): aumente a Memória Virtual do Windows para 16–32 GB para evitar erros 0x8007000E!", r.PagefileGb);
             }
 
             return r;
@@ -892,6 +1027,8 @@ namespace Gta6XumaLauncher
         public string PlayerName = "Player";
         public string ControlsMode = "";
         public string PromptsLayout = "";
+        public string GameLocale = "";
+        public string LauncherLang = "";
         public string UpdateRepo = AppMeta.DefaultUpdateRepo;
         public bool SetupCompleted = false;
         public bool WarmupCompleted = false;
@@ -964,6 +1101,8 @@ namespace Gta6XumaLauncher
                         else if (k == "GAMERTAG" && v.Length > 0) cfg.PlayerName = SanitizeGamertag(v);
                         else if (k == "CONTROLS") cfg.ControlsMode = NormalizeChoice(v);
                         else if (k == "PROMPTS") cfg.PromptsLayout = NormalizeChoice(v);
+                        else if (k == "GAME_LOCALE") cfg.GameLocale = LocaleHelper.NormalizeLocale(v);
+                        else if (k == "LAUNCHER_LANG") cfg.LauncherLang = LocaleHelper.NormalizeLocale(v);
                         else if (k == "UPDATE_REPO") cfg.UpdateRepo = v;
                         else if (k == "SETUP_DONE") cfg.SetupCompleted = (v == "1");
                         else if (k == "WARMUP_DONE") cfg.WarmupCompleted = (v == "1");
@@ -990,6 +1129,12 @@ namespace Gta6XumaLauncher
             {
                 cfg.PromptsLayout = NormalizeChoice(vPrompts);
             }
+            string vLocale;
+            if (vmap.TryGetValue("VICTORY_LOCALE", out vLocale))
+            {
+                cfg.GameLocale = LocaleHelper.NormalizeLocale(vLocale);
+            }
+            LocaleHelper.ApplyUiLang(cfg.LauncherLang);
             return cfg;
         }
 
@@ -1020,6 +1165,8 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("GAMERTAG=" + SanitizeGamertag(PlayerName));
                 sb.AppendLine("CONTROLS=" + NormalizeChoice(ControlsMode));
                 sb.AppendLine("PROMPTS=" + NormalizeChoice(PromptsLayout));
+                sb.AppendLine("GAME_LOCALE=" + LocaleHelper.NormalizeLocale(GameLocale));
+                sb.AppendLine("LAUNCHER_LANG=" + LocaleHelper.NormalizeLocale(LauncherLang));
                 sb.AppendLine("UPDATE_REPO=" + (UpdateRepo ?? "").Trim());
                 sb.AppendLine("SETUP_DONE=" + (SetupCompleted ? "1" : "0"));
                 sb.AppendLine("WARMUP_DONE=" + (WarmupCompleted ? "1" : "0"));
@@ -1048,6 +1195,11 @@ namespace Gta6XumaLauncher
         public string EvictLowPct;
         public string RoomPct;
         public string Specular;
+        public string VrsMode;
+        public string ShadowMax;
+        public string SmallCull;
+        public string LodScale;
+        public string QuietWaits;
         public bool IsCustom;
 
         public static readonly PresetSpec[] All = new[]
@@ -1055,8 +1207,8 @@ namespace Gta6XumaLauncher
             new PresetSpec
             {
                 Id = "series-s-720-16gb",
-                Title = "8GB VRAM + 16GB RAM · Series S 720p + FG 2X (Leve)",
-                Subtitle = "720p -> 1080p DLSS Quality · EVICT 78% · ROOM 75% · Catchup ON (2 workers)",
+                Title = "8GB VRAM + 16GB RAM · Series S 720p + VRS 2X1 + FG 2X",
+                Subtitle = "720p DLSS Quality · VRS 2x1 · Shadow 1024 · EVICT 74% < ROOM 78% (2 workers)",
                 Badge = "8GB / 16GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
@@ -1066,17 +1218,22 @@ namespace Gta6XumaLauncher
                 TexPassMs = "auto",
                 TexStageMs = "16",
                 TexCatchup = "1",
-                EvictPct = "78",
-                EvictLowPct = "68",
-                RoomPct = "75",
+                EvictPct = "74",
+                EvictLowPct = "66",
+                RoomPct = "78",
                 Specular = "",
+                VrsMode = "2x1",
+                ShadowMax = "1024",
+                SmallCull = "2.0",
+                LodScale = "0.65",
+                QuietWaits = "1",
                 IsCustom = false
             },
             new PresetSpec
             {
                 Id = "series-s-720-12g-16g",
                 Title = "10–12GB+ VRAM + 16GB RAM · Series S 720p Quality + FG 2X",
-                Subtitle = "720p -> 1080p DLSS Quality · EVICT 85% · ROOM 82% · Texturas Rápidas p/ 16GB RAM",
+                Subtitle = "720p -> 1080p DLSS Quality · EVICT 76% < ROOM 82% · Texturas Rápidas p/ 16GB RAM",
                 Badge = "12GB / 16GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
@@ -1086,17 +1243,22 @@ namespace Gta6XumaLauncher
                 TexPassMs = "auto",
                 TexStageMs = "20",
                 TexCatchup = "1",
-                EvictPct = "85",
-                EvictLowPct = "76",
+                EvictPct = "76",
+                EvictLowPct = "68",
                 RoomPct = "82",
                 Specular = "",
+                VrsMode = "",
+                ShadowMax = "2048",
+                SmallCull = "",
+                LodScale = "",
+                QuietWaits = "1",
                 IsCustom = false
             },
             new PresetSpec
             {
                 Id = "series-s-720-quality",
-                Title = "8GB VRAM + 32GB RAM · Series S 720p Quality + FG 2X",
-                Subtitle = "720p -> 1080p DLSS Quality · EVICT 80% · ROOM 78% · XUMA S8 + ReBAR",
+                Title = "8GB VRAM + 32GB RAM · Series S 720p + VRS 2X1 + FG 2X",
+                Subtitle = "720p DLSS Quality · Texturas FULL · VRS 2x1 · Shadow 1024 · EVICT 74% < ROOM 80%",
                 Badge = "8GB / 32GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
@@ -1106,17 +1268,22 @@ namespace Gta6XumaLauncher
                 TexPassMs = "auto",
                 TexStageMs = "16",
                 TexCatchup = "0",
-                EvictPct = "80",
-                EvictLowPct = "70",
-                RoomPct = "78",
+                EvictPct = "74",
+                EvictLowPct = "66",
+                RoomPct = "80",
                 Specular = "",
+                VrsMode = "2x1",
+                ShadowMax = "1024",
+                SmallCull = "2.0",
+                LodScale = "0.65",
+                QuietWaits = "1",
                 IsCustom = false
             },
             new PresetSpec
             {
                 Id = "series-x-1080-1440",
                 Title = "10–12GB VRAM · Series X 1080p->1440p + FG 2X",
-                Subtitle = "1080p -> 1440p DLSS Balanced · EVICT 85% · ROOM 82% · Assets Series X",
+                Subtitle = "1080p -> 1440p DLSS Balanced · Smart Evict 12GB · EVICT 76% < ROOM 84%",
                 Badge = "10–12GB+",
                 ConsoleProfile = "series-x",
                 SeriesSRes = "720",
@@ -1126,17 +1293,22 @@ namespace Gta6XumaLauncher
                 TexPassMs = "auto",
                 TexStageMs = "16",
                 TexCatchup = "0",
-                EvictPct = "85",
-                EvictLowPct = "76",
-                RoomPct = "82",
+                EvictPct = "76",
+                EvictLowPct = "68",
+                RoomPct = "84",
                 Specular = "",
+                VrsMode = "",
+                ShadowMax = "2048",
+                SmallCull = "",
+                LodScale = "",
+                QuietWaits = "1",
                 IsCustom = false
             },
             new PresetSpec
             {
                 Id = "series-x-1440-ultra",
                 Title = "16GB+ VRAM Ultra · Series X 1440p Quality + FG 2X",
-                Subtitle = "1440p Nativo DLSS Quality · EVICT 90% · ROOM 88% · Texturas Máximas",
+                Subtitle = "1440p Nativo DLSS Quality · EVICT 84% < ROOM 88% · Texturas Máximas",
                 Badge = "16GB+ ULTRA",
                 ConsoleProfile = "series-x",
                 SeriesSRes = "720",
@@ -1146,10 +1318,15 @@ namespace Gta6XumaLauncher
                 TexPassMs = "16",
                 TexStageMs = "24",
                 TexCatchup = "1",
-                EvictPct = "90",
-                EvictLowPct = "82",
+                EvictPct = "84",
+                EvictLowPct = "76",
                 RoomPct = "88",
                 Specular = "",
+                VrsMode = "",
+                ShadowMax = "",
+                SmallCull = "",
+                LodScale = "",
+                QuietWaits = "1",
                 IsCustom = false
             },
             new PresetSpec
@@ -1166,10 +1343,15 @@ namespace Gta6XumaLauncher
                 TexPassMs = "auto",
                 TexStageMs = "16",
                 TexCatchup = "0",
-                EvictPct = "80",
-                EvictLowPct = "70",
-                RoomPct = "78",
+                EvictPct = "74",
+                EvictLowPct = "66",
+                RoomPct = "80",
                 Specular = "",
+                VrsMode = "",
+                ShadowMax = "",
+                SmallCull = "",
+                LodScale = "",
+                QuietWaits = "",
                 IsCustom = true
             }
         };
@@ -1213,6 +1395,9 @@ namespace Gta6XumaLauncher
         private ComboBox _presetBox;
         private ComboBox _controlsBox;
         private ComboBox _promptsBox;
+        private ComboBox _gameLangBox;
+        private LocaleHelper.LocaleChoice[] _gameLocaleChoices;
+        private LocaleHelper.LocaleChoice[] _uiLangChoices;
         private TextBlock _detectedInputText;
         private Ellipse _detectedInputDot;
 
@@ -1263,6 +1448,8 @@ namespace Gta6XumaLauncher
         private TextBlock _setUpdateStatus;
         private ComboBox _setControlsBox;
         private ComboBox _setPromptsBox;
+        private ComboBox _setGameLangBox;
+        private ComboBox _setUiLangBox;
         private TextBlock _setDetectedHint;
         private CheckBox _setDebugChk;
 
@@ -1652,7 +1839,7 @@ namespace Gta6XumaLauncher
             var presetStack = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
             presetStack.Children.Add(new TextBlock
             {
-                Text = "PRESET GRÁFICO",
+                Text = LocaleHelper.T("PRESET GRÁFICO", "GRAPHICS PRESET", "PERFIL GRÁFICO"),
                 FontFamily = new FontFamily("Segoe UI Semibold"),
                 FontSize = 9.5,
                 Foreground = BrushHex("#7E90AA"),
@@ -1696,7 +1883,7 @@ namespace Gta6XumaLauncher
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Content = new TextBlock
                 {
-                    Text = "⚙  CONFIG",
+                    Text = LocaleHelper.T("⚙  CONFIG", "⚙  SETTINGS", "⚙  AJUSTES"),
                     FontFamily = new FontFamily("Segoe UI Semibold"),
                     FontSize = 12,
                     Foreground = BrushHex("#CBD5E1")
@@ -1897,14 +2084,15 @@ namespace Gta6XumaLauncher
                 Margin = new Thickness(0, 0, 0, 12)
             };
             var inputGrid = new Grid();
-            inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
-            inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
-            inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
+            inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
+            inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.10, GridUnitType.Star) });
+            inputGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.95, GridUnitType.Star) });
 
-            var ctrlCol = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+            var ctrlCol = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
             ctrlCol.Children.Add(new TextBlock
             {
-                Text = "🎮  CONTROLE / INPUT (AUTO OU MANUAL)",
+                Text = LocaleHelper.T("🎮  CONTROLE / INPUT", "🎮  CONTROLLER / INPUT", "🎮  CONTROL / INPUT"),
                 FontFamily = new FontFamily("Segoe UI Semibold"),
                 FontSize = 9.5,
                 Foreground = BrushHex("#7E90AA"),
@@ -1931,10 +2119,10 @@ namespace Gta6XumaLauncher
             Grid.SetColumn(ctrlCol, 0);
             inputGrid.Children.Add(ctrlCol);
 
-            var promptCol = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+            var promptCol = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
             promptCol.Children.Add(new TextBlock
             {
-                Text = "🖼  LAYOUT DE BOTÕES NA TELA (HUD)",
+                Text = LocaleHelper.T("🖼  LAYOUT DE BOTÕES (HUD)", "🖼  BUTTON PROMPTS (HUD)", "🖼  BOTONES EN PANTALLA"),
                 FontFamily = new FontFamily("Segoe UI Semibold"),
                 FontSize = 9.5,
                 Foreground = BrushHex("#7E90AA"),
@@ -1961,6 +2149,38 @@ namespace Gta6XumaLauncher
             Grid.SetColumn(promptCol, 1);
             inputGrid.Children.Add(promptCol);
 
+            _gameLocaleChoices = LocaleHelper.GameLocaleChoices();
+            _uiLangChoices = LocaleHelper.UiLangChoices();
+            var langCol = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
+            langCol.Children.Add(new TextBlock
+            {
+                Text = LocaleHelper.T("🌐  IDIOMA DO JOGO (AUTO)", "🌐  GAME LANGUAGE (AUTO)", "🌐  IDIOMA DEL JUEGO"),
+                FontFamily = new FontFamily("Segoe UI Semibold"),
+                FontSize = 9.5,
+                Foreground = BrushHex("#7E90AA"),
+                Margin = new Thickness(2, 0, 0, 3)
+            });
+            _gameLangBox = new ComboBox
+            {
+                Height = 30,
+                FontFamily = new FontFamily("Segoe UI Semibold"),
+                FontSize = 11.5,
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            foreach (var lc in _gameLocaleChoices) _gameLangBox.Items.Add(lc.Label);
+            _gameLangBox.SelectedIndex = LocaleHelper.IndexOf(_gameLocaleChoices, _cfg.GameLocale);
+            _gameLangBox.SelectionChanged += (s, e) =>
+            {
+                if (_syncingUi || _gameLangBox.SelectedIndex < 0) return;
+                _cfg.GameLocale = _gameLocaleChoices[_gameLangBox.SelectedIndex].Value;
+                _cfg.Save();
+                UpdateVictorySettingKeys();
+                UpdateActiveProfileBanner();
+            };
+            langCol.Children.Add(_gameLangBox);
+            Grid.SetColumn(langCol, 2);
+            inputGrid.Children.Add(langCol);
+
             var detectCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             var detectTitleRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 3) };
             _detectedInputDot = new Ellipse
@@ -1974,7 +2194,7 @@ namespace Gta6XumaLauncher
             detectTitleRow.Children.Add(_detectedInputDot);
             detectTitleRow.Children.Add(new TextBlock
             {
-                Text = "DISPOSITIVO DETECTADO AGORA",
+                Text = LocaleHelper.T("DETECTADO AGORA", "DETECTED NOW", "DETECTADO AHORA"),
                 FontFamily = new FontFamily("Segoe UI Semibold"),
                 FontSize = 9.5,
                 Foreground = BrushHex("#7E90AA")
@@ -1982,14 +2202,14 @@ namespace Gta6XumaLauncher
             detectCol.Children.Add(detectTitleRow);
             _detectedInputText = new TextBlock
             {
-                Text = "Verificando controles...",
+                Text = LocaleHelper.T("Verificando controles...", "Checking controllers...", "Comprobando controles..."),
                 FontFamily = new FontFamily("Segoe UI Semibold"),
                 FontSize = 12,
                 Foreground = Brushes.White,
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
             detectCol.Children.Add(_detectedInputText);
-            Grid.SetColumn(detectCol, 2);
+            Grid.SetColumn(detectCol, 3);
             inputGrid.Children.Add(detectCol);
 
             inputBar.Child = inputGrid;
@@ -2581,6 +2801,42 @@ namespace Gta6XumaLauncher
             };
             stack.Children.Add(_setDetectedHint);
 
+            // Game & Launcher Language in Settings modal
+            var setLangGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            setLangGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            setLangGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var setGameLangCol = new StackPanel { Margin = new Thickness(0, 0, 6, 0) };
+            setGameLangCol.Children.Add(new TextBlock
+            {
+                Text = LocaleHelper.T("Idioma do Jogo (Áudio/Textos/Menus):", "Game Language (Audio/Subtitles/Menus):", "Idioma del Juego (Audio/Textos/Menús):"),
+                FontFamily = new FontFamily("Segoe UI Semibold"),
+                FontSize = 12,
+                Foreground = BrushHex("#94A3B8"),
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+            _setGameLangBox = new ComboBox { Height = 34, FontSize = 12 };
+            foreach (var lc in _gameLocaleChoices) _setGameLangBox.Items.Add(lc.Label);
+            setGameLangCol.Children.Add(_setGameLangBox);
+            Grid.SetColumn(setGameLangCol, 0);
+            setLangGrid.Children.Add(setGameLangCol);
+
+            var setUiLangCol = new StackPanel { Margin = new Thickness(6, 0, 0, 0) };
+            setUiLangCol.Children.Add(new TextBlock
+            {
+                Text = LocaleHelper.T("Idioma do Launcher (Reinicia ao salvar):", "Launcher Language (Reopen to apply):", "Idioma del Launcher (Reabrir para aplicar):"),
+                FontFamily = new FontFamily("Segoe UI Semibold"),
+                FontSize = 12,
+                Foreground = BrushHex("#94A3B8"),
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+            _setUiLangBox = new ComboBox { Height = 34, FontSize = 12 };
+            foreach (var uc in _uiLangChoices) _setUiLangBox.Items.Add(uc.Label);
+            setUiLangCol.Children.Add(_setUiLangBox);
+            Grid.SetColumn(setUiLangCol, 1);
+            setLangGrid.Children.Add(setUiLangCol);
+            stack.Children.Add(setLangGrid);
+
             // GitHub Auto-Update Repo
             stack.Children.Add(new TextBlock
             {
@@ -2725,17 +2981,33 @@ namespace Gta6XumaLauncher
                     _cfg.ControlsMode = ControllerDetector.ControlsChoices[_setControlsBox.SelectedIndex].Value;
                 if (_setPromptsBox.SelectedIndex >= 0)
                     _cfg.PromptsLayout = ControllerDetector.PromptsChoices[_setPromptsBox.SelectedIndex].Value;
+                if (_setGameLangBox.SelectedIndex >= 0)
+                    _cfg.GameLocale = _gameLocaleChoices[_setGameLangBox.SelectedIndex].Value;
+                string prevUiLang = _cfg.LauncherLang ?? "";
+                if (_setUiLangBox.SelectedIndex >= 0)
+                    _cfg.LauncherLang = _uiLangChoices[_setUiLangBox.SelectedIndex].Value;
                 _cfg.Save();
                 UpdateVictorySettingKeys();
                 _syncingUi = true;
                 _controlsBox.SelectedIndex = ControllerDetector.IndexOf(ControllerDetector.ControlsChoices, _cfg.ControlsMode);
                 _promptsBox.SelectedIndex = ControllerDetector.IndexOf(ControllerDetector.PromptsChoices, _cfg.PromptsLayout);
+                _gameLangBox.SelectedIndex = LocaleHelper.IndexOf(_gameLocaleChoices, _cfg.GameLocale);
                 _syncingUi = false;
                 _topPlayerText.Text = "👤  " + _cfg.PlayerName;
                 LoadHeroSplash();
                 UpdatePathLabel();
                 UpdateActiveProfileBanner();
                 _settingsOverlay.Visibility = Visibility.Collapsed;
+                if (!string.Equals(prevUiLang, _cfg.LauncherLang ?? "", StringComparison.OrdinalIgnoreCase))
+                {
+                    LocaleHelper.ApplyUiLang(_cfg.LauncherLang);
+                    MessageBox.Show(
+                        LocaleHelper.T(
+                            "Idioma do launcher salvo! Feche e abra o GTA6-XUMA novamente para aplicar a interface no novo idioma.",
+                            "Launcher language saved! Reopen GTA6-XUMA to apply the interface in the new language.",
+                            "¡Idioma del launcher guardado! Vuelve a abrir GTA6-XUMA para aplicar la interfaz en el nuevo idioma."),
+                        "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
             };
             btns.Children.Add(cancelBtn);
             btns.Children.Add(saveBtn);
@@ -3548,10 +3820,15 @@ namespace Gta6XumaLauncher
             string vPrompts;
             if (vmap.TryGetValue("VICTORY_PROMPTS", out vPrompts))
                 _cfg.PromptsLayout = LauncherConfig.NormalizeChoice(vPrompts);
+            string vLocale;
+            if (vmap.TryGetValue("VICTORY_LOCALE", out vLocale))
+                _cfg.GameLocale = LocaleHelper.NormalizeLocale(vLocale);
 
             _syncingUi = true;
             _controlsBox.SelectedIndex = ControllerDetector.IndexOf(ControllerDetector.ControlsChoices, _cfg.ControlsMode);
             _promptsBox.SelectedIndex = ControllerDetector.IndexOf(ControllerDetector.PromptsChoices, _cfg.PromptsLayout);
+            if (_gameLangBox != null)
+                _gameLangBox.SelectedIndex = LocaleHelper.IndexOf(_gameLocaleChoices, _cfg.GameLocale);
             _syncingUi = false;
             UpdateActiveProfileBanner();
         }
@@ -3614,8 +3891,16 @@ namespace Gta6XumaLauncher
             string hudLabel = string.IsNullOrEmpty(_cfg.PromptsLayout)
                 ? "Auto"
                 : ControllerDetector.ShortLabelOf(ControllerDetector.PromptsChoices, _cfg.PromptsLayout);
+            string langLabel = _gameLocaleChoices != null
+                ? LocaleHelper.ShortLabelOf(_gameLocaleChoices, _cfg.GameLocale)
+                : "Auto";
 
-            _activeProfileLabel.Text = string.Format("PERFIL ATUAL: {0}   ·   CONTROLE: {1}   ·   HUD: {2}", profileName, ctrlLabel, hudLabel);
+            _activeProfileLabel.Text = string.Format(
+                LocaleHelper.T(
+                    "PERFIL ATUAL: {0}   ·   CONTROLE: {1}   ·   HUD: {2}   ·   IDIOMA: {3}",
+                    "ACTIVE PROFILE: {0}   ·   INPUT: {1}   ·   HUD: {2}   ·   LANG: {3}",
+                    "PERFIL ACTUAL: {0}   ·   CONTROL: {1}   ·   HUD: {2}   ·   IDIOMA: {3}"),
+                profileName, ctrlLabel, hudLabel, langLabel);
         }
 
         private void OpenWizard(int step)
@@ -3770,7 +4055,9 @@ namespace Gta6XumaLauncher
             _setRepoBox.Text = _cfg.UpdateRepo ?? "";
             _setControlsBox.SelectedIndex = ControllerDetector.IndexOf(ControllerDetector.ControlsChoices, _cfg.ControlsMode);
             _setPromptsBox.SelectedIndex = ControllerDetector.IndexOf(ControllerDetector.PromptsChoices, _cfg.PromptsLayout);
-            _setDetectedHint.Text = "Detectado agora: " + _detectedController.DisplayName;
+            _setGameLangBox.SelectedIndex = LocaleHelper.IndexOf(_gameLocaleChoices, _cfg.GameLocale);
+            _setUiLangBox.SelectedIndex = LocaleHelper.IndexOf(_uiLangChoices, _cfg.LauncherLang);
+            _setDetectedHint.Text = LocaleHelper.T("Detectado agora: ", "Detected now: ", "Detectado ahora: ") + _detectedController.DisplayName;
             _setDetectedHint.Foreground = BrushHex(_detectedController.AccentHex);
             _setDebugChk.IsChecked = _cfg.ShowDebugConsole;
             _settingsOverlay.Visibility = Visibility.Visible;
@@ -4027,6 +4314,7 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_SLOT_EVICT_PERCENT=" + p.EvictPct);
                 sb.AppendLine("VICTORY_SLOT_EVICT_LOW_PERCENT=" + p.EvictLowPct);
                 sb.AppendLine("VICTORY_SAMPLED_EVICT=auto");
+                sb.AppendLine("VICTORY_RESIDENCY_HIGH=");
                 sb.AppendLine("VICTORY_ALLOCATOR_TRIM=1");
                 sb.AppendLine("VICTORY_CARD_BUFFERS_MB=" + (p.Id == "series-s-720-12g-16g" ? "3584" : ""));
                 sb.AppendLine("VICTORY_TEXTURE_ROOM_PERCENT=" + p.RoomPct);
@@ -4035,8 +4323,13 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_AMBIENT=0.8");
                 sb.AppendLine("VICTORY_AMBIENT_SPECULAR=" + p.Specular);
                 sb.AppendLine("VICTORY_AMBIENT_AIR=1");
-                sb.AppendLine("VICTORY_VRS=");
+                sb.AppendLine("VICTORY_VRS=" + (p.VrsMode ?? ""));
                 sb.AppendLine("VICTORY_MOTION_BLUR=");
+                sb.AppendLine("VICTORY_SHADOW_MAX=" + (p.ShadowMax ?? ""));
+                sb.AppendLine("VICTORY_SMALL_CULL=" + (p.SmallCull ?? ""));
+                sb.AppendLine("VICTORY_LOD_SCALE=" + (p.LodScale ?? ""));
+                sb.AppendLine("VICTORY_NARROW_BARRIERS=");
+                sb.AppendLine("VICTORY_QUIET_WAITS=" + (p.QuietWaits ?? ""));
                 sb.AppendLine("VICTORY_EARLY_DEPTH=1");
                 sb.AppendLine("VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298");
                 sb.AppendLine("VICTORY_WATER_LIGHT=");
@@ -4055,6 +4348,7 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_PORT_CONSTANTS=");
                 sb.AppendLine("VICTORY_CONTROLS=" + LauncherConfig.NormalizeChoice(_cfg.ControlsMode));
                 sb.AppendLine("VICTORY_PROMPTS=" + LauncherConfig.NormalizeChoice(_cfg.PromptsLayout));
+                sb.AppendLine("VICTORY_LOCALE=" + LocaleHelper.NormalizeLocale(_cfg.GameLocale));
                 sb.AppendLine("VICTORY_FPS_LINE=1");
                 sb.AppendLine("VICTORY_PANEL=0");
                 File.WriteAllText(LauncherConfig.VictorySettingsPath, sb.ToString(), Encoding.UTF8);
@@ -4074,11 +4368,16 @@ namespace Gta6XumaLauncher
                 var lines = File.ReadAllLines(LauncherConfig.VictorySettingsPath).ToList();
                 bool setCtrl = false;
                 bool setPrompts = false;
+                bool setLocale = false;
+                bool setSampledEvict = false;
                 bool setCardBuf = false;
                 bool setCommitFloor = false;
                 bool setPipeWait = false;
+                int roomIdx = -1, evictIdx = -1, evictLowIdx = -1;
+                int roomVal = -1, evictVal = -1;
                 string ctrlVal = LauncherConfig.NormalizeChoice(_cfg.ControlsMode);
                 string promptsVal = LauncherConfig.NormalizeChoice(_cfg.PromptsLayout);
+                string localeVal = LocaleHelper.NormalizeLocale(_cfg.GameLocale);
 
                 bool isRtx50 = _hwReport != null && _hwReport.GpuName != null &&
                     _hwReport.GpuName.ToUpperInvariant().IndexOf("RTX 50", StringComparison.Ordinal) >= 0;
@@ -4095,6 +4394,29 @@ namespace Gta6XumaLauncher
                     {
                         lines[i] = "VICTORY_PROMPTS=" + promptsVal;
                         setPrompts = true;
+                    }
+                    else if (t.StartsWith("VICTORY_LOCALE=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        lines[i] = "VICTORY_LOCALE=" + localeVal;
+                        setLocale = true;
+                    }
+                    else if (t.StartsWith("VICTORY_SAMPLED_EVICT=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        setSampledEvict = true;
+                    }
+                    else if (t.StartsWith("VICTORY_TEXTURE_ROOM_PERCENT=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        roomIdx = i;
+                        int.TryParse(t.Substring("VICTORY_TEXTURE_ROOM_PERCENT=".Length).Trim(), out roomVal);
+                    }
+                    else if (t.StartsWith("VICTORY_SLOT_EVICT_PERCENT=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        evictIdx = i;
+                        int.TryParse(t.Substring("VICTORY_SLOT_EVICT_PERCENT=".Length).Trim(), out evictVal);
+                    }
+                    else if (t.StartsWith("VICTORY_SLOT_EVICT_LOW_PERCENT=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        evictLowIdx = i;
                     }
                     else if (t.StartsWith("VICTORY_CARD_BUFFERS_MIN_KB=", StringComparison.OrdinalIgnoreCase))
                     {
@@ -4127,8 +4449,21 @@ namespace Gta6XumaLauncher
                         lines[i] = "VICTORY_MENU_FRAMEGEN=2";
                     }
                 }
+                // Auto-repair legacy EVICT >= ROOM deadlock (prevented SLOT_EVICT from ever freeing VRAM!)
+                if (roomIdx >= 0 && evictIdx >= 0 && roomVal >= 65 && evictVal >= roomVal)
+                {
+                    int fixedEvict = Math.Max(60, roomVal - 6);
+                    int fixedLow = Math.Max(52, fixedEvict - 8);
+                    lines[evictIdx] = "VICTORY_SLOT_EVICT_PERCENT=" + fixedEvict;
+                    if (evictLowIdx >= 0)
+                        lines[evictLowIdx] = "VICTORY_SLOT_EVICT_LOW_PERCENT=" + fixedLow;
+                    else
+                        lines.Add("VICTORY_SLOT_EVICT_LOW_PERCENT=" + fixedLow);
+                }
                 if (!setCtrl) lines.Add("VICTORY_CONTROLS=" + ctrlVal);
                 if (!setPrompts) lines.Add("VICTORY_PROMPTS=" + promptsVal);
+                if (!setLocale) lines.Add("VICTORY_LOCALE=" + localeVal);
+                if (!setSampledEvict) lines.Add("VICTORY_SAMPLED_EVICT=auto");
                 if (!setCardBuf) lines.Add("VICTORY_CARD_BUFFERS_MIN_KB=512");
                 if (!setCommitFloor) lines.Add("VICTORY_COMMIT_FLOOR_MB=2048");
                 if (!setPipeWait) lines.Add("VICTORY_PIPELINE_WAIT_MS=120");
@@ -4356,6 +4691,7 @@ namespace Gta6XumaLauncher
             string tag = LauncherConfig.SanitizeGamertag(_cfg.PlayerName);
             string ctrlVal = LauncherConfig.NormalizeChoice(_cfg.ControlsMode);
             string promptsVal = LauncherConfig.NormalizeChoice(_cfg.PromptsLayout);
+            string localeVal = LocaleHelper.NormalizeLocale(_cfg.GameLocale);
 
             var vmap = LauncherConfig.ReadVictorySettingsMap();
             string consoleProf = preset.IsCustom && vmap.ContainsKey("VICTORY_MENU_CONSOLE") ? vmap["VICTORY_MENU_CONSOLE"] : preset.ConsoleProfile;
@@ -4374,6 +4710,7 @@ namespace Gta6XumaLauncher
             args.Append("--set VICTORY_WARMUP_RESTART=0 ");
             args.Append("--set VICTORY_CONTROLS=").Append(ctrlVal).Append(' ');
             args.Append("--set VICTORY_PROMPTS=").Append(promptsVal).Append(' ');
+            args.Append("--set VICTORY_LOCALE=").Append(localeVal).Append(' ');
             args.Append("--set \"VICTORY_GAMERTAG=").Append(tag).Append('"');
 
             _isRunningGame = true;
