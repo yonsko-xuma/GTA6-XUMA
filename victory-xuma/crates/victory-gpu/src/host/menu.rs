@@ -27,6 +27,7 @@ const VK_E: u16 = 0x45;
 const VK_R: u16 = 0x52;
 const VK_P: u16 = 0x50;
 const VK_T: u16 = 0x54;
+const VK_X: u16 = 0x58;
 
 const PANEL_W: u32 = 620;
 const PANEL_H: u32 = 380;
@@ -537,10 +538,10 @@ const ITEMS: &[Item] = &[
         desc: ["KEEPS CONSOLE EARLY-Z REJECTION.", "SAVES PIXEL SHADER WORK. KEEP ON.", "NEEDS RESTART (R)."],
     },
     Item {
-        tab: Tab::Graphics, var: "VICTORY_WAVE_FOLDED", label: "WAVE64 SHADOW FIX",
-        values: &[("", "ON (EXACT)"), ("0", "OFF (FAST)")],
+        tab: Tab::Graphics, var: "VICTORY_WAVE_FOLDED", label: "WAVE64 FOLDING",
+        values: &[("", "AUTO (29.03 SMART)"), ("0", "OFF (MAX FPS)"), ("1", "FULL (SLOW)")],
         live: false,
-        desc: ["EXACT WAVE64-ON-WAVE32 SHADOWS & HAIR/BEARD!", "FIXES BLOCKY SHADOWS + RECOVERS 175 SHADERS.", "NEW IN 29.01 - KEEP ON! NEEDS RESTART (R)."],
+        desc: ["29.03 SMART FOLDING: HIGH FPS + NO TREE FLICKER!", "ONLY FOLDS THE ~1/3 SHADERS THAT NEED IT.", "KEEP AUTO! FULL (1) CAN DROP FPS. NEEDS RESTART."],
     },
     Item {
         tab: Tab::Graphics, var: "VICTORY_BVH_MISS", label: "NO PURPLE PLANTS",
@@ -815,9 +816,9 @@ fn events() -> &'static Mutex<Vec<InputEvent>> {
     static EVENTS: OnceLock<Mutex<Vec<InputEvent>>> = OnceLock::new();
     EVENTS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("victory-xuma menu input".into()).spawn(|| {
-            const WATCHED: [u16; 15] = [
+            const WATCHED: [u16; 16] = [
                 VK_F1, VK_ESCAPE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_TAB, VK_BACK,
-                VK_Q, VK_E, VK_R, VK_P, VK_T, VK_LBUTTON,
+                VK_Q, VK_E, VK_R, VK_P, VK_T, VK_X, VK_LBUTTON,
             ];
             let mut was = [false; WATCHED.len()];
             loop {
@@ -1412,7 +1413,7 @@ impl Menu {
 
         if ly >= FOOTER_Y && ly < FOOTER_Y + FOOTER_H && lx >= LEFT_X && lx < PANEL_W - LEFT_X {
             let total_w = PANEL_W - 2 * LEFT_X;
-            let btn = (((lx - LEFT_X) * 5) / total_w).min(4);
+            let btn = (((lx - LEFT_X) * 6) / total_w).min(5);
             match btn {
                 0 => self.trigger_trim(),
                 1 => {
@@ -1420,8 +1421,9 @@ impl Menu {
                         self.restart(false);
                     }
                 }
-                2 => self.trigger_preload(),
-                3 => self.reset(),
+                2 => self.save_and_quit(),
+                3 => self.trigger_preload(),
+                4 => self.reset(),
                 _ => {
                     crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
                     self.confirm_preload = false;
@@ -1429,6 +1431,19 @@ impl Menu {
                     self.changed = true;
                 }
             }
+        }
+    }
+
+    fn save_and_quit(&mut self) {
+        if self.save() {
+            tracing::info!("settings menu: saved, closing the game");
+            // SAFETY: ending this process after saving victory-settings.txt.
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                TerminateProcess(GetCurrentProcess(), 0);
+            }
+            std::process::exit(0);
         }
     }
 
@@ -1505,6 +1520,7 @@ impl Menu {
                                 self.restart(false);
                             }
                         }
+                        VK_X => self.save_and_quit(),
                         VK_P => self.trigger_preload(),
                         VK_BACK => self.reset(),
                         _ => {}
@@ -1649,7 +1665,7 @@ impl Menu {
         c.fill_rect(1, 4, PANEL_W - 2, 26, COL_CARD);
         c.fill_rect(1, 30, PANEL_W - 2, 1, COL_BORDER);
         c.text(12, 13, "GTA6-XUMA", COL_TEXT);
-        c.text(72, 13, "// 29.01 LIVE", COL_CRIMSON);
+        c.text(72, 13, "// 29.03 LIVE", COL_CRIMSON);
         let pending = self.restart_pending_count();
         if pending > 0 {
             let badge = format!("{pending} RESTART");
@@ -2006,23 +2022,24 @@ impl Menu {
             c.text_clipped(RIGHT_X + 12, toast_y + 3, 58, &self.note, COL_TEXT);
         }
 
-        const BTNS: [(&str, u8); 5] = [
-            ("[T] TRIM VRAM", 1),
-            ("[R] SAVE & RESTART", 2),
-            ("[P] PRELOAD SHADERS", 0),
+        const BTNS: [(&str, u8); 6] = [
+            ("[T] TRIM", 1),
+            ("[R] RESTART", 2),
+            ("[X] SAVE+QUIT", 0),
+            ("[P] PRELOAD", 0),
             ("[BKSP] RESET", 0),
             ("[ESC] CLOSE", 0),
         ];
         let total_w = PANEL_W - 2 * LEFT_X;
-        let gap = 6u32;
-        let btn_w = (total_w - gap * 4) / 5;
+        let gap = 5u32;
+        let btn_w = (total_w - gap * 5) / 6;
         for (bi, &(label, style)) in BTNS.iter().enumerate() {
             let bx = LEFT_X + (bi as u32) * (btn_w + gap);
-            let bw = if bi == 4 { PANEL_W - LEFT_X - bx } else { btn_w };
+            let bw = if bi == 5 { PANEL_W - LEFT_X - bx } else { btn_w };
             let bg = match style {
                 2 => COL_CRIMSON,
                 1 => [22, 74, 44],
-                _ if bi == 2 && self.confirm_preload => COL_ORANGE,
+                _ if bi == 3 && self.confirm_preload => COL_ORANGE,
                 _ => COL_BTN_BG,
             };
             let border = if style == 2 { COL_TEXT } else if style == 1 { COL_GREEN } else { COL_BORDER };

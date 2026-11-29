@@ -25,7 +25,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.2.1";
+        public const string Version = "2.3.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -2052,7 +2052,7 @@ namespace Gta6XumaLauncher
             var footDock = new DockPanel();
             footDock.Children.Add(new TextBlock
             {
-                Text = "GTA6-XUMA v" + AppMeta.Version + "  ·  Engine VIctory-XUMA 29.01 + XUMA Stage 8 SDK (MIT)",
+                Text = "GTA6-XUMA v" + AppMeta.Version + "  ·  Engine VIctory-XUMA 29.03 + XUMA Stage 8 SDK (MIT)",
                 FontFamily = new FontFamily("Segoe UI"),
                 FontSize = 11,
                 Foreground = BrushHex("#64748B"),
@@ -3971,7 +3971,7 @@ namespace Gta6XumaLauncher
             {
                 Directory.CreateDirectory(LauncherConfig.VictoryHome);
                 var sb = new StringBuilder();
-                sb.AppendLine("# Saved by GTA6-XUMA Launcher (Engine 29.01 + XUMA Stage 8).");
+                sb.AppendLine("# Saved by GTA6-XUMA Launcher (Engine 29.03 + XUMA Stage 8).");
                 sb.AppendLine("VICTORY_MENU_CONSOLE=" + p.ConsoleProfile);
                 sb.AppendLine("VICTORY_MENU_RES=" + p.SeriesXRes);
                 sb.AppendLine("VICTORY_MENU_S_RES=" + p.SeriesSRes);
@@ -4340,7 +4340,7 @@ namespace Gta6XumaLauncher
             _isRunningGame = true;
             SetButtonsEnabled(false);
             _playBtnText.Text = "●  EM EXECUÇÃO";
-            ShowProgress("Iniciando GTA6-XUMA (" + tag + ")...", "Carregando engine 29.01 + XUMA Stage 8 + Direct3D 12 (pressione F1 no jogo para ajustes LIVE)...", true, false);
+            ShowProgress("Iniciando GTA6-XUMA (" + tag + ")...", "Carregando engine 29.03 + XUMA Stage 8 + Direct3D 12 (pressione F1 no jogo para ajustes LIVE)...", true, false);
 
             try
             {
