@@ -26,7 +26,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.7.0";
+        public const string Version = "2.7.1";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -1226,7 +1226,7 @@ namespace Gta6XumaLauncher
                 ShadowMax = "1024",
                 SmallCull = "2.0",
                 LodScale = "0.65",
-                QuietWaits = "1",
+                QuietWaits = "",
                 IsCustom = false
             },
             new PresetSpec
@@ -1251,7 +1251,7 @@ namespace Gta6XumaLauncher
                 ShadowMax = "2048",
                 SmallCull = "",
                 LodScale = "",
-                QuietWaits = "1",
+                QuietWaits = "",
                 IsCustom = false
             },
             new PresetSpec
@@ -1276,7 +1276,7 @@ namespace Gta6XumaLauncher
                 ShadowMax = "1024",
                 SmallCull = "2.0",
                 LodScale = "0.65",
-                QuietWaits = "1",
+                QuietWaits = "",
                 IsCustom = false
             },
             new PresetSpec
@@ -1301,7 +1301,7 @@ namespace Gta6XumaLauncher
                 ShadowMax = "2048",
                 SmallCull = "",
                 LodScale = "",
-                QuietWaits = "1",
+                QuietWaits = "",
                 IsCustom = false
             },
             new PresetSpec
@@ -1326,7 +1326,7 @@ namespace Gta6XumaLauncher
                 ShadowMax = "",
                 SmallCull = "",
                 LodScale = "",
-                QuietWaits = "1",
+                QuietWaits = "",
                 IsCustom = false
             },
             new PresetSpec
@@ -4439,6 +4439,11 @@ namespace Gta6XumaLauncher
                     {
                         // Prevents 4-6 GB pinned RAM commit spikes that trigger 29.01 compilemem OOM/2 FPS stall
                         lines[i] = "VICTORY_INPLACE=";
+                    }
+                    else if (string.Equals(t, "VICTORY_QUIET_WAITS=1", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // v2.7.1 hotfix: QUIET_WAITS=1 caused black screen on boot/menus; clear legacy v2.7.0 setting
+                        lines[i] = "VICTORY_QUIET_WAITS=";
                     }
                     else if (!isRtx50 &&
                              (string.Equals(t, "VICTORY_MENU_FRAMEGEN=3", StringComparison.OrdinalIgnoreCase) ||

@@ -1644,12 +1644,17 @@ fn workers() -> bool {
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
         );
-        // On <= 20 GB RAM systems (e.g. 16 GB RAM), 8+ parallel NVIDIA DXC/PTX
-        // compiles spike RAM/commit past Windows' 8 GiB shared GPU cap, causing
-        // 3 FPS pagefile thrash and first-cutscene crashes (Issue #1). Cap to 2
-        // unless the user explicitly set VICTORY_PIPELINE_WORKERS.
-        if std::env::var_os("VICTORY_PIPELINE_WORKERS").is_none() && crate::residency::small_host_ram() {
-            workers = workers.min(2);
+        // Cap default parallel NVIDIA DXC/PTX shader compiles to avoid commit-limit
+        // spikes that trigger 0x8007000E (E_OUTOFMEMORY) during cold pipeline loads:
+        // - <= 20 GB RAM (16 GB PCs): cap to 2 workers (Issue #1)
+        // - <= 36 GB RAM (32 GB PCs): cap to 4 workers (prevents 15-compile bursts)
+        // Explicit VICTORY_PIPELINE_WORKERS still wins.
+        if std::env::var_os("VICTORY_PIPELINE_WORKERS").is_none() {
+            if crate::residency::small_host_ram() {
+                workers = workers.min(2);
+            } else if crate::residency::limited_host_ram() {
+                workers = workers.min(4);
+            }
         }
         tracing::info!(workers, small_ram = crate::residency::small_host_ram(), "pipeline workers");
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);

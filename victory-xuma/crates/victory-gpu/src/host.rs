@@ -492,45 +492,20 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 }
 
 /// Whether memory of the card that shaders use every frame is made with the
-/// highest residency priority (`VICTORY_RESIDENCY_HIGH`; default `auto`: ON on
-/// `<= 12 GiB` VRAM cards, `0` off, `1` forced on everywhere):
+/// highest residency priority (`VICTORY_RESIDENCY_HIGH=1`; off by default —
+/// opt-in via F1 `XUMA MEM -> VRAM RESIDENCY PIN`):
 /// card buffers (card sides of title buffers and windows, hash buffers) and
 /// render targets, depth, and unordered-access textures and their twins.
-/// Plain textures keep the normal priority. When the card's budget runs short
-/// the system moves memory into the PC's, and with this it moves plain
-/// textures first instead of spilling hot render targets over PCIe.
+/// Kept opt-in because pinning 5,000+ allocations at MAXIMUM on 8 GB cards
+/// can starve the NVIDIA driver of evictable VRAM during cold shader compilation
+/// (causing `0x8007000E` pipeline creation failures).
 fn residency_high() -> bool {
-    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-    let cached = MODE.load(Ordering::Relaxed);
-    if cached != u8::MAX {
-        return cached != 0;
-    }
-    let explicit = std::env::var("VICTORY_RESIDENCY_HIGH").ok();
-    match explicit.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false") => {
-            MODE.store(0, Ordering::Relaxed);
-            false
-        }
-        Some("1" | "on" | "true") => {
-            MODE.store(1, Ordering::Relaxed);
-            true
-        }
-        _ => {
-            // AUTO: enable on <= 12 GiB VRAM GPUs once the host adapter budget is known.
-            let Some([budget, ..]) = host().and_then(|h| h.video_memory()) else {
-                return false;
-            };
-            let on = budget > 0 && budget <= (12u64 << 30);
-            MODE.store(u8::from(on), Ordering::Relaxed);
-            if on {
-                tracing::info!(
-                    budget_mb = budget >> 20,
-                    "VICTORY_RESIDENCY_HIGH=auto: enabled for <=12 GiB VRAM (pins RTs/depth/UAVs/buffers in VRAM ahead of idle textures)"
-                );
-            }
-            on
-        }
-    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_RESIDENCY_HIGH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
 }
 
 /// Gives new card memory shaders use every frame the highest residency

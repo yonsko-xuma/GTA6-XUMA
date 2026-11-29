@@ -2155,10 +2155,10 @@ mod decoded {
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
     pub(super) fn default_mb(total_mb: u64) -> usize {
-        if total_mb < 24 * 1024 {
+        // Auto-enabled only on >= 48 GiB RAM PCs so 16-32 GiB systems keep every
+        // MiB of commit headroom free for parallel shader compilation during loading.
+        if total_mb < 44 * 1024 {
             0
-        } else if total_mb < 40 * 1024 {
-            512
         } else {
             1024
         }
@@ -2293,7 +2293,7 @@ mod decoded {
         assert!(c.get(&k(0), 16).is_none());
         assert!(c.get(&k(1), 16).is_some() && c.get(&k(2), 16).is_some());
         assert_eq!(default_mb(16 * 1024), 0);
-        assert_eq!(default_mb(32 * 1024), 512);
+        assert_eq!(default_mb(32 * 1024), 0);
         assert_eq!(default_mb(64 * 1024), 1024);
     }
 }
