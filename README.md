@@ -1,6 +1,6 @@
 # GTA6-XUMA
 
-Launcher moderno estilo Steam, SDK de gerenciamento de memória **XUMA Stage 8** e runtime **VIctory-XUMA (base 29.03)** para otimização de carregamento de texturas, controle de VRAM/RAM, Hardware VRS Tier 2, seleção automática de idioma, controles multi-plataforma e atualizações automáticas.
+Launcher moderno estilo Steam, SDK de gerenciamento de memória **XUMA Stage 8** e runtime **VIctory-XUMA (base 29.05)** para otimização de carregamento de texturas, controle de VRAM/RAM, Hardware VRS Tier 2, seleção automática de idioma, controles multi-plataforma e atualizações automáticas.
 
 > **Aviso importante:** Este repositório **não contém nenhum arquivo do jogo** (`game_scarlett_master.exe`, arquivos `.rpf` ou assets proprietários). Cada usuário deve apontar o launcher para a própria cópia local.
 
@@ -53,7 +53,7 @@ O **XUMA Stage 8 SDK** (`xuma/` — C++20, licença MIT, 100% clean-room) atua c
 | :--- | :--- | :--- |
 | `launcher/` | Launcher WPF (`GTA6-XUMA.exe`), script de build e empacotador de Releases | **MIT** |
 | `xuma/` | SDK C++20 XUMA Stage 8 (`xuma.dll`) — implementação clean-room | **MIT** |
-| `victory-xuma/` | Fork otimizado do engine VIctory-NVIDIA (`victory-xuma.exe`, base 29.03) | **GPL-3.0** |
+| `victory-xuma/` | Fork otimizado do engine VIctory-NVIDIA (`victory-xuma.exe`, base 29.05) | **GPL-3.0** |
 
 ---
 

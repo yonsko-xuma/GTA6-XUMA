@@ -26,7 +26,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.7.1";
+        public const string Version = "2.8.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -1369,6 +1369,7 @@ namespace Gta6XumaLauncher
         private string _victoryExe;
         private Process _activeProcess;
         private bool _isWarming = false;
+        private bool _isDownloadingSdk = false;
         private bool _isRunningGame = false;
         private bool _isUpdating = false;
         private bool _syncingUi = false;
@@ -4294,7 +4295,7 @@ namespace Gta6XumaLauncher
             {
                 Directory.CreateDirectory(LauncherConfig.VictoryHome);
                 var sb = new StringBuilder();
-                sb.AppendLine("# Saved by GTA6-XUMA Launcher (Engine 29.03 + XUMA Stage 8).");
+                sb.AppendLine("# Saved by GTA6-XUMA Launcher (Engine 29.05 + XUMA Stage 8).");
                 sb.AppendLine("VICTORY_MENU_CONSOLE=" + p.ConsoleProfile);
                 sb.AppendLine("VICTORY_MENU_RES=" + p.SeriesXRes);
                 sb.AppendLine("VICTORY_MENU_S_RES=" + p.SeriesSRes);
@@ -4479,6 +4480,16 @@ namespace Gta6XumaLauncher
 
         private async Task DownloadDlssAsync()
         {
+            if (_isWarming || _isRunningGame || _isUpdating || _isDownloadingSdk)
+            {
+                MessageBox.Show(
+                    LocaleHelper.T(
+                        "Aguarde o término do Warm-Up ou da operação atual antes de baixar o SDK (DLSS / FSR 3).",
+                        "Please wait for Warm-Up or the current operation to finish before downloading the SDK (DLSS / FSR 3).",
+                        "Espera a que termine el Warm-Up o la operación actual antes de descargar el SDK (DLSS / FSR 3)."),
+                    "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
             if (!File.Exists(_victoryExe))
             {
                 MessageBox.Show("Arquivo victory-xuma.exe não encontrado na pasta do launcher.", "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
@@ -4492,6 +4503,8 @@ namespace Gta6XumaLauncher
             string sub = installFsrOnly
                 ? "Conectando ao pacote oficial do AMD FidelityFX FSR 3..."
                 : "Conectando ao repositório oficial da NVIDIA...";
+            _isDownloadingSdk = true;
+            SetButtonsEnabled(false);
             ShowProgress(title, sub, true, true);
             try
             {
@@ -4520,14 +4533,20 @@ namespace Gta6XumaLauncher
             {
                 MessageBox.Show("Erro ao baixar SDK (" + subCmd + "): " + ex.Message, "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
             }
-            HideProgress();
-            RefreshReadinessCards();
-            UpdateWizardDlssUi();
+            finally
+            {
+                _activeProcess = null;
+                _isDownloadingSdk = false;
+                SetButtonsEnabled(true);
+                HideProgress();
+                RefreshReadinessCards();
+                UpdateWizardDlssUi();
+            }
         }
 
         private async Task RunWarmupAsync(bool fullPreload, bool launchAfter)
         {
-            if (_isWarming || _isRunningGame || _isUpdating) return;
+            if (_isWarming || _isRunningGame || _isUpdating || _isDownloadingSdk) return;
             if (string.IsNullOrEmpty(_cfg.GameExePath) || !File.Exists(_cfg.GameExePath))
             {
                 OpenWizard(0);
@@ -4671,7 +4690,7 @@ namespace Gta6XumaLauncher
 
         private async Task LaunchGameAsync()
         {
-            if (_isWarming || _isRunningGame || _isUpdating) return;
+            if (_isWarming || _isRunningGame || _isUpdating || _isDownloadingSdk) return;
             if (string.IsNullOrEmpty(_cfg.GameExePath) || !File.Exists(_cfg.GameExePath))
             {
                 OpenWizard(0);
@@ -4830,7 +4849,7 @@ namespace Gta6XumaLauncher
 
         private async Task ApplyUpdateAsync()
         {
-            if (_isWarming || _isRunningGame || _isUpdating || _availableRelease == null) return;
+            if (_isWarming || _isRunningGame || _isUpdating || _isDownloadingSdk || _availableRelease == null) return;
             if (string.IsNullOrEmpty(_availableRelease.ZipUrl))
             {
                 if (!string.IsNullOrEmpty(_availableRelease.HtmlUrl))
@@ -4953,6 +4972,8 @@ namespace Gta6XumaLauncher
             _presetBox.IsEnabled = enabled;
             _controlsBox.IsEnabled = enabled;
             _promptsBox.IsEnabled = enabled;
+            if (_gameLangBox != null) _gameLangBox.IsEnabled = enabled;
+            if (_dlssInstallBtn != null) _dlssInstallBtn.IsEnabled = enabled;
         }
 
         // ---------------- UI HELPERS ----------------
