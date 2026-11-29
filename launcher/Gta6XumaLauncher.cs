@@ -25,7 +25,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.3.1";
+        public const string Version = "2.4.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -266,12 +266,48 @@ namespace Gta6XumaLauncher
         {
             try
             {
-                string dir = System.IO.Path.Combine(LauncherConfig.VictoryHome, "cache");
-                if (!Directory.Exists(dir)) return 0.0;
+                var roots = new List<string>();
+                if (!string.IsNullOrEmpty(LauncherConfig.VictoryHome)) roots.Add(LauncherConfig.VictoryHome);
+                string envHome = Environment.GetEnvironmentVariable("VICTORY_HOME");
+                if (!string.IsNullOrEmpty(envHome)) roots.Add(envHome);
+                string localVictory = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory");
+                roots.Add(localVictory);
+                string besideVictory = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "victory");
+                roots.Add(besideVictory);
+
+                string[] subNames = new[] { "cache", "shaders", "pipelines", "shader-cache" };
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 long total = 0;
-                foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                foreach (string r in roots)
                 {
-                    try { total += new FileInfo(f).Length; } catch { }
+                    if (string.IsNullOrEmpty(r) || !Directory.Exists(r)) continue;
+                    string normRoot = System.IO.Path.GetFullPath(r).TrimEnd('\\');
+                    if (!seen.Add(normRoot)) continue;
+                    foreach (string sub in subNames)
+                    {
+                        string dir = System.IO.Path.Combine(normRoot, sub);
+                        if (!Directory.Exists(dir)) continue;
+                        foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                        {
+                            try { total += new FileInfo(f).Length; } catch { }
+                        }
+                    }
+                    // Also count top-level .bin/.pso/.cache pipeline library files inside VictoryHome/data
+                    string dataDir = System.IO.Path.Combine(normRoot, "data");
+                    if (Directory.Exists(dataDir))
+                    {
+                        foreach (var f in Directory.EnumerateFiles(dataDir, "*", SearchOption.AllDirectories))
+                        {
+                            try
+                            {
+                                string ext = System.IO.Path.GetExtension(f).ToLowerInvariant();
+                                if (ext == ".bin" || ext == ".pso" || ext == ".cache" || ext == ".dxil")
+                                    total += new FileInfo(f).Length;
+                            }
+                            catch { }
+                        }
+                    }
                 }
                 return total / (1024.0 * 1024.0 * 1024.0);
             }
@@ -3991,13 +4027,14 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_SLOT_EVICT_PERCENT=" + p.EvictPct);
                 sb.AppendLine("VICTORY_SLOT_EVICT_LOW_PERCENT=" + p.EvictLowPct);
                 sb.AppendLine("VICTORY_ALLOCATOR_TRIM=1");
-                sb.AppendLine("VICTORY_CARD_BUFFERS_MB=");
+                sb.AppendLine("VICTORY_CARD_BUFFERS_MB=" + (p.Id == "series-s-720-12g-16g" ? "3584" : ""));
                 sb.AppendLine("VICTORY_TEXTURE_ROOM_PERCENT=" + p.RoomPct);
                 sb.AppendLine("VICTORY_TEXTURE_NO_WAIT=1");
                 sb.AppendLine("VICTORY_STREAMLINE_PRESENT=1");
                 sb.AppendLine("VICTORY_AMBIENT=0.8");
                 sb.AppendLine("VICTORY_AMBIENT_SPECULAR=" + p.Specular);
                 sb.AppendLine("VICTORY_AMBIENT_AIR=1");
+                sb.AppendLine("VICTORY_VRS=");
                 sb.AppendLine("VICTORY_EARLY_DEPTH=1");
                 sb.AppendLine("VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298");
                 sb.AppendLine("VICTORY_WATER_LIGHT=");

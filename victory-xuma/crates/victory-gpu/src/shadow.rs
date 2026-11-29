@@ -370,6 +370,17 @@ fn card_limits() -> (u64, u64) {
         {
             max_bytes = max_bytes.max(xuma_cap);
         }
+        // On 16 GB RAM PCs with >= 9 GiB dedicated VRAM (e.g. RTX 3060 12GB / 4070 12GB),
+        // offload up to 32% of local VRAM (max 4 GiB) for card buffer copies so they stay
+        // out of Windows' tight 8 GiB shared GPU RAM ceiling even without Resizable BAR.
+        if max_override.is_none()
+            && crate::residency::small_host_ram()
+            && let Some(budget) = vram_budget
+            && budget >= (9u64 << 30)
+        {
+            let offload_cap = ((budget / 100) * 32).min(4096u64 << 20);
+            max_bytes = max_bytes.max(offload_cap);
+        }
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;

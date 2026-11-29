@@ -630,6 +630,7 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    shading_rate: Option<(u32, [u32; 2])>,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -1920,6 +1921,7 @@ impl State {
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
+        self.shading_rate = None;
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
@@ -2194,6 +2196,20 @@ impl State {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
+        let mode = vrs_mode();
+        if mode >= 2 {
+            let main_scene = viewports
+                .first()
+                .is_some_and(|vp| vp.Width >= 640.0 && vp.Height >= 360.0);
+            let boost_rate = if main_scene {
+                if mode == 3 { 0x5 } else { 0x4 }
+            } else {
+                0x0
+            };
+            let (base_rate, combiners) = self.shading_rate.unwrap_or((0, [0, 0]));
+            let effective = if base_rate == 0 { boost_rate } else { base_rate };
+            crate::draw::apply_shading_rate(list, effective, combiners);
+        }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
@@ -2247,6 +2263,28 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, rate: u32, combiners: [u32; 2]) {
+        self.shading_rate = Some((rate, combiners));
+        let mode = vrs_mode();
+        if mode == 0 {
+            return;
+        }
+        let effective = if mode >= 2 && rate == 0 {
+            let main_scene = self
+                .viewports
+                .first()
+                .is_some_and(|vp| vp.Width >= 640.0 && vp.Height >= 360.0);
+            if main_scene {
+                if mode == 3 { 0x5 } else { 0x4 }
+            } else {
+                0x0
+            }
+        } else {
+            rate
+        };
+        crate::draw::apply_shading_rate(list, effective, combiners);
+    }
+
     /// Restore guest bindings after a list cut or an internal depth pass.
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
@@ -2277,6 +2315,20 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if vrs_mode() > 0 {
+            if let Some((rate, combiners)) = self.shading_rate {
+                self.set_shading_rate(list, rate, combiners);
+            } else if vrs_mode() >= 2 && !self.viewports.is_empty() {
+                let main_scene = self
+                    .viewports
+                    .first()
+                    .is_some_and(|vp| vp.Width >= 640.0 && vp.Height >= 360.0);
+                if main_scene {
+                    let boost_rate = if vrs_mode() == 3 { 0x5 } else { 0x4 };
+                    crate::draw::apply_shading_rate(list, boost_rate, [0, 0]);
+                }
+            }
         }
     }
 
@@ -7813,6 +7865,75 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+/// Live-switchable Variable Rate Shading mode (`VICTORY_VRS`):
+/// `0` = off, `1` = auto/forward title calls (default), `2` = boost 2x1, `3` = boost 2x2.
+static VRS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+fn parse_vrs_mode(raw: Option<&str>) -> u8 {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => 0,
+        Some("2x1" | "1x2" | "light") => 2,
+        Some("2x2" | "perf" | "max") => 3,
+        _ => 1,
+    }
+}
+
+pub(crate) fn vrs_mode() -> u8 {
+    let cur = VRS_MODE.load(Ordering::Relaxed);
+    if cur != u8::MAX {
+        return cur;
+    }
+    let parsed = parse_vrs_mode(std::env::var("VICTORY_VRS").ok().as_deref());
+    VRS_MODE.store(parsed, Ordering::Relaxed);
+    parsed
+}
+
+pub(crate) fn set_live_vrs(value: &str) {
+    let parsed = parse_vrs_mode(Some(value));
+    VRS_MODE.store(parsed, Ordering::Relaxed);
+    tracing::info!(mode = parsed, raw = value, "VICTORY_VRS updated live");
+}
+
+fn sanitize_shading_rate(rate: u32, additional: bool) -> i32 {
+    match rate {
+        0x0 => 0x0,                      // 1x1
+        0x1 => 0x1,                      // 1x2
+        0x4 => 0x4,                      // 2x1
+        0x5 => 0x5,                      // 2x2
+        0x6 if additional => 0x6,        // 2x4
+        0x9 if additional => 0x9,        // 4x2
+        0xa if additional => 0xa,        // 4x4
+        0x6 | 0x9 | 0xa => 0x5,          // clamp 4x rates to 2x2 when additional rates unsupported
+        _ => 0x0,
+    }
+}
+
+fn sanitize_combiners(combiners: [u32; 2]) -> [windows::Win32::Graphics::Direct3D12::D3D12_SHADING_RATE_COMBINER; 2] {
+    use windows::Win32::Graphics::Direct3D12::D3D12_SHADING_RATE_COMBINER;
+    [
+        D3D12_SHADING_RATE_COMBINER(if combiners[0] <= 4 { combiners[0] as i32 } else { 0 }),
+        D3D12_SHADING_RATE_COMBINER(if combiners[1] <= 4 { combiners[1] as i32 } else { 0 }),
+    ]
+}
+
+pub(crate) fn apply_shading_rate(list: &HostList, rate: u32, combiners: [u32; 2]) {
+    let Some((tier, additional)) = crate::host::host().map(|h| h.vrs_caps()) else {
+        return;
+    };
+    if tier == 0 {
+        return;
+    }
+    use windows::Win32::Graphics::Direct3D12::{D3D12_SHADING_RATE, ID3D12GraphicsCommandList5};
+    if let Ok(l5) = list.list.cast::<ID3D12GraphicsCommandList5>() {
+        let sr = D3D12_SHADING_RATE(sanitize_shading_rate(rate, additional));
+        let comb = sanitize_combiners(combiners);
+        // D3D12 spec: Tier 1 requires pCombiners == nullptr; Tier 2 accepts two combiners.
+        let comb_ptr = if tier >= 2 { Some(comb.as_ptr()) } else { None };
+        // SAFETY: open command list on a device verified to support VRS tier >= 1.
+        unsafe { l5.RSSetShadingRate(sr, comb_ptr) };
     }
 }
 

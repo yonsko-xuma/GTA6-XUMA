@@ -2522,26 +2522,23 @@ extern "system" fn depth_force_z_order_x(_: This, force: i32) {
 }
 
 /// `RSSetShadingRate(baseShadingRate, combiners)` (0x3e0, newer lists
-/// 0x3f0): `combiners` is null or two
-/// `D3D12_SHADING_RATE_COMBINER`s. Not applied; each distinct setting
-/// other than 1x1 with pass-through combiners (`D3D12_SHADING_RATE_1X1`,
-/// `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`, both 0), D3D12's reset
-/// state, is logged once (the first eight), to show whether the title
-/// shades coarsely at all.
-// shortcut: not applied; every pixel is shaded at full rate.
-extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) {
+/// 0x3f0): forwarded directly to hardware D3D12 Tier 1/2 VRS on RTX GPUs
+/// (`VICTORY_VRS=auto|2x1|2x2|0`).
+extern "system" fn shading_rate(this: This, rate: u32, combiners: *const [u32; 2]) {
     static NOTED: Noted = Noted::new();
     // SAFETY: the title passes null or two combiners.
     let [first, second] = unsafe { combiners.as_ref() }.copied().unwrap_or([0, 0]);
     let setting =
         u64::from(rate) | u64::from(first & 0xffff) << 16 | u64::from(second & 0xffff) << 32;
     if setting != 0 && NOTED.first(setting) {
-        tracing::warn!(
+        tracing::info!(
             rate = format_args!("{rate:#x}"),
             combiners = ?[first, second],
-            "RSSetShadingRate: a shading rate the host does not apply"
+            "RSSetShadingRate: forwarding console VRS to host GPU"
         );
     }
+    #[cfg(windows)]
+    with_set_state(this, |list, s| s.set_shading_rate(list, rate, [first, second]));
 }
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or

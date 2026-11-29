@@ -689,7 +689,14 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    let ms = ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram());
+    // On 16 GB RAM PCs (Windows 8 GiB shared GPU ceiling), aggressively recycle
+    // idle host copies once they exceed 3 GiB so D3D12 upload buffers never hit
+    // 0x8007000E (E_OUTOFMEMORY) / GPU TDR (GTA6-XUMA Issue #2).
+    if crate::residency::small_host_ram() && crate::shadow::live_copies()[1] >= (3u64 << 30) {
+        return ms.min(2_000);
+    }
+    ms
 }
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
@@ -6759,6 +6766,39 @@ impl Host {
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
             tracing::info!(supported, "host depth bounds support");
             supported
+        })
+    }
+
+    /// Host GPU Variable Rate Shading capability `(tier, additional_rates)` from
+    /// `D3D12_FEATURE_D3D12_OPTIONS6` (`0` = unsupported, `1` = Tier 1, `2` = Tier 2).
+    pub(crate) fn vrs_caps(&self) -> (u32, bool) {
+        static VRS: OnceLock<(u32, bool)> = OnceLock::new();
+        *VRS.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let caps = if ok {
+                (
+                    options.VariableShadingRateTier.0 as u32,
+                    options.AdditionalShadingRatesSupported.as_bool(),
+                )
+            } else {
+                (0, false)
+            };
+            tracing::info!(
+                vrs_tier = caps.0,
+                additional_rates = caps.1,
+                "host Variable Rate Shading (VRS) hardware capability"
+            );
+            caps
         })
     }
 

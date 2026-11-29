@@ -532,6 +532,12 @@ const ITEMS: &[Item] = &[
         desc: ["CAPS VOLUMETRIC FOG BRIGHTNESS.", "TEST DIFFERENT VALUES LIVE IN REAL TIME!", "APPLIES INSTANTLY ON NEXT FRAME!"],
     },
     Item {
+        tab: Tab::Graphics, var: "VICTORY_VRS", label: "VRS TIER 2 (GDKX)",
+        values: &[("", "AUTO (TITLE)"), ("2x1", "BOOST 2X1 (+FPS)"), ("2x2", "BOOST 2X2 (MAX)"), ("0", "OFF")],
+        live: true,
+        desc: ["HARDWARE VARIABLE RATE SHADING ON RTX GPUS!", "AUTO FORWARDS CONSOLE VRS; 2X1/2X2 BOOSTS FPS.", "APPLIES LIVE ON NEXT FRAME!"],
+    },
+    Item {
         tab: Tab::Graphics, var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST",
         values: ON_UNSET,
         live: false,
@@ -1223,6 +1229,7 @@ impl Menu {
             "VICTORY_AMBIENT" => crate::ambient::set_live_ambient(value),
             "VICTORY_AMBIENT_SPECULAR" => crate::ambient::set_live_specular(value),
             "VICTORY_AMBIENT_AIR" => crate::ambient::set_live_air(value),
+            "VICTORY_VRS" => crate::draw::set_live_vrs(value),
             "VICTORY_CONTROLS" => crate::set_live_controls_mode(value),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
