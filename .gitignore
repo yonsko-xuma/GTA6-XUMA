@@ -1,0 +1,12 @@
+# Nunca enviar arquivos do jogo, saves, caches ou binários temporários
+*.rpf
+*.xvd
+game_scarlett_master.exe
+xbs_splash.png
+victory-xuma/target/
+xuma/build/
+releases/
+GTA6-XUMA/
+*.log
+*.dmp
+*.zip
