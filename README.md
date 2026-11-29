@@ -36,6 +36,7 @@ O **XUMA Stage 8 SDK** (`xuma/` — C++20, licença MIT, 100% clean-room) atua c
   - **Warm-Up Completo (todos os pipelines)**: precisa de **`~10 GB livres`** no disco do cache.
 - **Gerenciador de Save Games**: backup com 1 clique, restauração segura (com backup automático antes), importar/exportar `.zip` e Gamertag configurável.
 - **Atualizador Automático (GitHub Releases)**: verifica novas versões ao abrir, baixa o `.zip` oficial da Release e atualiza os binários automaticamente preservando saves e configurações.
+- **Relatório de Desempenho Opt-In (`📊 REPORTAR`)**: com autorização explícita do usuário e prévia sanitizada (remove nome de usuário/caminhos pessoais e nunca inclui saves), coleta hardware completo + métricas do último log de gameplay e envia em 1 clique para as Issues (`performance-report`) ou exporta um pacote `.zip` sanitizado.
 
 ### 2. Menu Live Control In-Game (`[F1]` e `[F3]`)
 - **`[F1]`**: Análise do seu PC + Recomendado, Perfil Atual (`[CUSTOM]` / `ATIVO`), troca de controle **ao vivo**, layout de HUD, ajustes de VRAM/Texturas/DLSS/FG em tempo real e `[T] Trim VRAM`.

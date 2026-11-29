@@ -25,7 +25,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.1.2";
+        public const string Version = "2.2.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -345,6 +345,283 @@ namespace Gta6XumaLauncher
                 info.IsNewer = !string.IsNullOrEmpty(info.Version) && CompareVersions(info.Version, AppMeta.Version) > 0;
                 return info;
             }
+        }
+    }
+
+    public class DiagnosticBundle
+    {
+        public string Title = "";
+        public string Markdown = "";
+        public string LatestLogPath = "";
+        public string SanitizedLogTail = "";
+        public string SanitizedSettings = "";
+    }
+
+    public static class PerformanceReportBuilder
+    {
+        public static string SanitizeText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            string s = Regex.Replace(text, @"[A-Za-z]:\\Users\\[^\\""\s]+", @"C:\Users\<USER>", RegexOptions.IgnoreCase);
+            string user = Environment.UserName;
+            if (!string.IsNullOrEmpty(user) && user.Length >= 3)
+            {
+                s = Regex.Replace(s, Regex.Escape(user), "<USER>", RegexOptions.IgnoreCase);
+            }
+            string machine = Environment.MachineName;
+            if (!string.IsNullOrEmpty(machine) && machine.Length >= 3)
+            {
+                s = Regex.Replace(s, Regex.Escape(machine), "<PC>", RegexOptions.IgnoreCase);
+            }
+            return s;
+        }
+
+        private static string QueryWmiSingle(string query, string prop)
+        {
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(query))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        if (obj[prop] != null) return obj[prop].ToString().Trim();
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        public static DiagnosticBundle Build(HardwareReport hw, LauncherConfig cfg, string activeProfileSummary, string userNotes)
+        {
+            var bundle = new DiagnosticBundle();
+            var sb = new StringBuilder();
+
+            string gpuDriver = "";
+            string gpuMode = "";
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("SELECT Name, DriverVersion, CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate FROM Win32_VideoController"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        string name = (obj["Name"] ?? "").ToString().Trim();
+                        if (name.IndexOf(hw.GpuName, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            gpuDriver = (obj["DriverVersion"] ?? "").ToString().Trim();
+                            string w = (obj["CurrentHorizontalResolution"] ?? "").ToString();
+                            string h = (obj["CurrentVerticalResolution"] ?? "").ToString();
+                            string hz = (obj["CurrentRefreshRate"] ?? "").ToString();
+                            if (!string.IsNullOrEmpty(w) && !string.IsNullOrEmpty(h))
+                                gpuMode = string.Format("{0}x{1} @ {2}Hz", w, h, string.IsNullOrEmpty(hz) ? "?" : hz);
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            string cpuCores = QueryWmiSingle("SELECT NumberOfCores FROM Win32_Processor", "NumberOfCores");
+            string cpuClock = QueryWmiSingle("SELECT MaxClockSpeed FROM Win32_Processor", "MaxClockSpeed");
+            string osCaption = QueryWmiSingle("SELECT Caption FROM Win32_OperatingSystem", "Caption");
+            string osBuild = QueryWmiSingle("SELECT BuildNumber FROM Win32_OperatingSystem", "BuildNumber");
+
+            double freeRamGb = 0;
+            double commitLimitGb = 0;
+            double freeCommitGb = 0;
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("SELECT FreePhysicalMemory, TotalVirtualMemorySize, FreeVirtualMemory FROM Win32_OperatingSystem"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        freeRamGb = Convert.ToDouble(obj["FreePhysicalMemory"]) / (1024.0 * 1024.0);
+                        commitLimitGb = Convert.ToDouble(obj["TotalVirtualMemorySize"]) / (1024.0 * 1024.0);
+                        freeCommitGb = Convert.ToDouble(obj["FreeVirtualMemory"]) / (1024.0 * 1024.0);
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            double freeDiskGb = DiskSpaceHelper.FreeCacheDriveGb();
+            double cacheGb = DiskSpaceHelper.CacheUsedGb();
+
+            bundle.Title = string.Format("[Perf] {0} ({1:0}GB) + {2:0}GB RAM — GTA6-XUMA v{3}",
+                hw.GpuName, hw.VramGb, hw.RamGb, AppMeta.Version);
+
+            sb.AppendLine("## Relatório de Desempenho — GTA6-XUMA v" + AppMeta.Version);
+            sb.AppendLine("> Enviado com autorização explícita do usuário (dados pessoais e caminhos sanitizados).");
+            sb.AppendLine();
+
+            if (!string.IsNullOrWhiteSpace(userNotes))
+            {
+                sb.AppendLine("### Observações do Jogador");
+                sb.AppendLine(SanitizeText(userNotes.Trim()));
+                sb.AppendLine();
+            }
+
+            sb.AppendLine("### Hardware Completo");
+            sb.AppendLine("| Componente | Especificação |");
+            sb.AppendLine("| :--- | :--- |");
+            sb.AppendLine("| **GPU** | " + hw.GpuName + " (~" + hw.VramGb.ToString("0.0") + " GB VRAM dedicada) |");
+            if (!string.IsNullOrEmpty(gpuDriver)) sb.AppendLine("| **Driver GPU** | `" + gpuDriver + "` |");
+            if (!string.IsNullOrEmpty(gpuMode)) sb.AppendLine("| **Monitor** | " + gpuMode + " |");
+            sb.AppendLine(string.Format("| **CPU** | {0} ({1} cores / {2} threads{3}) |",
+                hw.CpuName, string.IsNullOrEmpty(cpuCores) ? "?" : cpuCores, hw.Threads,
+                string.IsNullOrEmpty(cpuClock) ? "" : (" @ " + cpuClock + " MHz")));
+            sb.AppendLine(string.Format("| **RAM Física** | {0:0} GB total ({1:0.1} GB livres agora) |", hw.RamGb, freeRamGb));
+            sb.AppendLine(string.Format("| **Commit / Pagefile** | {0:0.1} GB limite ({1:0.1} GB livres) |", commitLimitGb, freeCommitGb));
+            sb.AppendLine(string.Format("| **Sistema Operacional** | {0} (Build {1}) |",
+                string.IsNullOrEmpty(osCaption) ? Environment.OSVersion.ToString() : osCaption,
+                string.IsNullOrEmpty(osBuild) ? "?" : osBuild));
+            sb.AppendLine(string.Format("| **Disco / Cache** | Cache atual: {0:0.2} GB · Livre no disco: {1:0.1} GB |", cacheGb, freeDiskGb));
+            sb.AppendLine();
+
+            sb.AppendLine("### Perfil & Launcher");
+            sb.AppendLine("- **Versão:** `GTA6-XUMA v" + AppMeta.Version + "`");
+            sb.AppendLine("- **Resumo Ativo:** `" + SanitizeText(activeProfileSummary) + "`");
+            sb.AppendLine("- **Recomendado pelo Analisador:** `" + hw.RecommendedTitle + "`");
+            sb.AppendLine();
+
+            // Parse latest play log metrics
+            string logsDir = System.IO.Path.Combine(LauncherConfig.VictoryHome, "logs");
+            FileInfo latestLog = null;
+            try
+            {
+                if (Directory.Exists(logsDir))
+                {
+                    latestLog = Directory.GetFiles(logsDir, "victory-nvidia-play-*.log")
+                        .Select(p => new FileInfo(p))
+                        .OrderByDescending(f => f.LastWriteTime)
+                        .FirstOrDefault();
+                }
+            }
+            catch { }
+
+            sb.AppendLine("### Métricas da Última Gameplay");
+            if (latestLog == null || !latestLog.Exists)
+            {
+                sb.AppendLine("_Nenhum log de gameplay encontrado ainda em `%LOCALAPPDATA%\\victory\\logs`._");
+            }
+            else
+            {
+                bundle.LatestLogPath = latestLog.FullName;
+                sb.AppendLine(string.Format("- **Log analisado:** `{0}` ({1:0.1} MB · {2:dd/MM/yyyy HH:mm})",
+                    latestLog.Name, latestLog.Length / (1024.0 * 1024.0), latestLog.LastWriteTime));
+
+                string xumaLine = "";
+                string slLine = "";
+                string cardLimitsLine = "";
+                string libLine = "";
+                string refusedSummary = "";
+                string lastProcmem = "";
+                string lastCompilemem = "";
+                string lastCardClock = "";
+                string lastCardMeter = "";
+                string lastThin = "";
+                string lastHostCopies = "";
+                double thinSum = 0;
+                double thinMax = 0;
+                int thinCount = 0;
+                int oomCount = 0;
+                var tailQueue = new Queue<string>();
+
+                try
+                {
+                    using (var fs = new FileStream(latestLog.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8))
+                    {
+                        string line;
+                        while ((line = sr.ReadLine()) != null)
+                        {
+                            if (tailQueue.Count >= 220) tailQueue.Dequeue();
+                            tailQueue.Enqueue(line);
+
+                            if (xumaLine.Length == 0 && line.IndexOf("XUMA Stage 8 SDK attached", StringComparison.Ordinal) >= 0) xumaLine = line;
+                            else if (slLine.Length == 0 && line.IndexOf("Streamline loaded", StringComparison.Ordinal) >= 0) slLine = line;
+                            else if (cardLimitsLine.Length == 0 && line.IndexOf("card buffer limits", StringComparison.Ordinal) >= 0) cardLimitsLine = line;
+                            else if (line.IndexOf("host pipeline library saved", StringComparison.Ordinal) >= 0) libLine = line;
+                            else if (line.IndexOf("pipeline failures:", StringComparison.Ordinal) >= 0) refusedSummary = line;
+                            else if (line.IndexOf("0x8007000e", StringComparison.OrdinalIgnoreCase) >= 0) oomCount++;
+                            else if (line.IndexOf("process memory:", StringComparison.Ordinal) >= 0) lastProcmem = line;
+                            else if (line.IndexOf("compile memory: process", StringComparison.Ordinal) >= 0) lastCompilemem = line;
+                            else if (line.IndexOf("the card's clock per frame:", StringComparison.Ordinal) >= 0) lastCardClock = line;
+                            else if (line.IndexOf("the card's time per frame by kind", StringComparison.Ordinal) >= 0) lastCardMeter = line;
+                            else if (line.IndexOf("host copies in the card's memory:", StringComparison.Ordinal) >= 0) lastHostCopies = line;
+                            else if (line.IndexOf("(VICTORY_THIN):", StringComparison.Ordinal) >= 0)
+                            {
+                                lastThin = line;
+                                var m = Regex.Match(line, @"in\s+([0-9]+(?:\.[0-9]+)?)\s+ms");
+                                if (m.Success)
+                                {
+                                    double msVal;
+                                    if (double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out msVal))
+                                    {
+                                        if (msVal > 5.0)
+                                        {
+                                            thinSum += msVal;
+                                            thinCount++;
+                                            if (msVal > thinMax) thinMax = msVal;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    sb.AppendLine("- _Aviso ao ler log: " + SanitizeText(ex.Message) + "_");
+                }
+
+                if (thinCount > 0)
+                    sb.AppendLine(string.Format("- **VICTORY_THIN (tradução CPU):** média `{0:0.1} ms` · pico `{1:0.1} ms` ({2} amostras)", thinSum / thinCount, thinMax, thinCount));
+                if (oomCount > 0)
+                    sb.AppendLine(string.Format("- **Erros 0x8007000E (OOM):** `{0}` ocorrências", oomCount));
+
+                sb.AppendLine("```text");
+                if (!string.IsNullOrEmpty(xumaLine)) sb.AppendLine(SanitizeText(xumaLine));
+                if (!string.IsNullOrEmpty(slLine)) sb.AppendLine(SanitizeText(slLine));
+                if (!string.IsNullOrEmpty(cardLimitsLine)) sb.AppendLine(SanitizeText(cardLimitsLine));
+                if (!string.IsNullOrEmpty(lastCardClock)) sb.AppendLine(SanitizeText(lastCardClock));
+                if (!string.IsNullOrEmpty(lastCardMeter)) sb.AppendLine(SanitizeText(lastCardMeter));
+                if (!string.IsNullOrEmpty(lastThin)) sb.AppendLine(SanitizeText(lastThin));
+                if (!string.IsNullOrEmpty(lastHostCopies)) sb.AppendLine(SanitizeText(lastHostCopies));
+                if (!string.IsNullOrEmpty(lastProcmem)) sb.AppendLine(SanitizeText(lastProcmem));
+                if (!string.IsNullOrEmpty(lastCompilemem)) sb.AppendLine(SanitizeText(lastCompilemem));
+                if (!string.IsNullOrEmpty(refusedSummary)) sb.AppendLine(SanitizeText(refusedSummary));
+                if (!string.IsNullOrEmpty(libLine)) sb.AppendLine(SanitizeText(libLine));
+                sb.AppendLine("```");
+
+                var tailSb = new StringBuilder();
+                foreach (var tl in tailQueue) tailSb.AppendLine(SanitizeText(tl));
+                bundle.SanitizedLogTail = tailSb.ToString();
+            }
+
+            // Sanitized victory-settings.txt
+            if (File.Exists(LauncherConfig.VictorySettingsPath))
+            {
+                try
+                {
+                    string rawSettings = File.ReadAllText(LauncherConfig.VictorySettingsPath, Encoding.UTF8);
+                    bundle.SanitizedSettings = SanitizeText(rawSettings);
+                    sb.AppendLine();
+                    sb.AppendLine("<details><summary>victory-settings.txt (sanitizado)</summary>");
+                    sb.AppendLine();
+                    sb.AppendLine("```ini");
+                    sb.AppendLine(bundle.SanitizedSettings.Trim());
+                    sb.AppendLine("```");
+                    sb.AppendLine("</details>");
+                }
+                catch { }
+            }
+
+            bundle.Markdown = sb.ToString();
+            return bundle;
         }
     }
     public class InputChoice
@@ -890,6 +1167,17 @@ namespace Gta6XumaLauncher
         private TextBox _backupLabelBox;
         private StackPanel _backupsListPanel;
 
+        // Performance Report overlay (Opt-In)
+        private Grid _reportOverlay;
+        private CheckBox _repConsentChk;
+        private TextBox _repNotesBox;
+        private TextBox _repPreviewBox;
+        private TextBlock _repStatusText;
+        private Button _repSendGitHubBtn;
+        private Button _repExportZipBtn;
+        private Button _repCopyBtn;
+        private DiagnosticBundle _lastBundle;
+
         private static SolidColorBrush BrushHex(string hex)
         {
             return (SolidColorBrush)(new BrushConverter().ConvertFrom(hex));
@@ -1047,6 +1335,26 @@ namespace Gta6XumaLauncher
             topBar.Children.Add(brandPanel);
 
             var topRight = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+
+            // Opt-in Performance Report Pill
+            var repBtn = new Button
+            {
+                Height = 28,
+                Padding = new Thickness(10, 0, 10, 0),
+                Margin = new Thickness(0, 0, 8, 0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Enviar relatório opcional de hardware e desempenho (com autorização prévia) para melhorar o GTA6-XUMA",
+                Content = new TextBlock
+                {
+                    Text = "📊  REPORTAR",
+                    FontFamily = new FontFamily("Segoe UI Semibold"),
+                    FontSize = 11,
+                    Foreground = BrushHex("#34D399")
+                }
+            };
+            repBtn.Template = MakeRoundedButtonTemplate(6, "#990D241C", "#CC153A2E", "#CC0A1C16");
+            repBtn.Click += (s, e) => OpenReportOverlay();
+            topRight.Children.Add(repBtn);
 
             // Check for Updates Pill
             var updBtn = new Button
@@ -1704,6 +2012,9 @@ namespace Gta6XumaLauncher
 
             _savesOverlay = BuildSavesOverlay();
             rootGrid.Children.Add(_savesOverlay);
+
+            _reportOverlay = BuildReportOverlay();
+            rootGrid.Children.Add(_reportOverlay);
 
             Content = outer;
         }
@@ -2464,6 +2775,323 @@ namespace Gta6XumaLauncher
             modal.Child = stack;
             overlay.Children.Add(modal);
             return overlay;
+        }
+
+        private Grid BuildReportOverlay()
+        {
+            var overlay = new Grid { Background = BrushHex("#CC06090F"), Visibility = Visibility.Collapsed };
+            var modal = new Border
+            {
+                Width = 760,
+                MaxHeight = 680,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                CornerRadius = new CornerRadius(14),
+                Background = BrushHex("#131A26"),
+                BorderBrush = BrushHex("#2D3B54"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(26, 20, 26, 20),
+                Effect = new DropShadowEffect { BlurRadius = 32, ShadowDepth = 8, Opacity = 0.85, Color = Colors.Black }
+            };
+
+            var stack = new StackPanel();
+            stack.Children.Add(new TextBlock
+            {
+                Text = "📊  Reportar Desempenho & Hardware (Opcional)",
+                FontFamily = new FontFamily("Segoe UI"),
+                FontWeight = FontWeights.Bold,
+                FontSize = 20,
+                Foreground = Brushes.White
+            });
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Ajude a otimizar o GTA6-XUMA para mais placas e processadores! Nada é enviado automaticamente: revise abaixo os dados exatos (seu nome de usuário do Windows, caminhos pessoais e saves são removidos automaticamente).",
+                FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 11.5,
+                Foreground = BrushHex("#94A3B8"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 5, 0, 10)
+            });
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = "O que aconteceu na gameplay? (opcional — ex.: FPS médio, travamentos, cena, texturas):",
+                FontFamily = new FontFamily("Segoe UI Semibold"),
+                FontSize = 11.5,
+                Foreground = BrushHex("#CBD5E1"),
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+            var notesRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            notesRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            notesRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _repNotesBox = new TextBox
+            {
+                Height = 34,
+                Background = BrushHex("#0B1018"),
+                Foreground = Brushes.White,
+                BorderBrush = BrushHex("#2D3B54"),
+                Padding = new Thickness(9, 6, 9, 6),
+                FontSize = 12
+            };
+            Grid.SetColumn(_repNotesBox, 0);
+            notesRow.Children.Add(_repNotesBox);
+
+            var refreshRepBtn = new Button
+            {
+                Height = 34,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(8, 0, 0, 0),
+                Cursor = Cursors.Hand,
+                Content = new TextBlock { Text = "🔄 ATUALIZAR PRÉVIA", Foreground = BrushHex("#E2E8F0"), FontWeight = FontWeights.SemiBold, FontSize = 11 }
+            };
+            refreshRepBtn.Template = MakeRoundedButtonTemplate(6, "#1E293B", "#2E3F5C", "#161E2C");
+            refreshRepBtn.Click += async (s, e) => await RefreshReportPreviewAsync();
+            Grid.SetColumn(refreshRepBtn, 1);
+            notesRow.Children.Add(refreshRepBtn);
+            stack.Children.Add(notesRow);
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = "PRÉVIA EXATA DO RELATÓRIO QUE SERÁ COMPARTILHADO (SANITIZADO):",
+                FontFamily = new FontFamily("Segoe UI Semibold"),
+                FontSize = 10,
+                Foreground = BrushHex("#7E90AA"),
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+
+            _repPreviewBox = new TextBox
+            {
+                Height = 250,
+                IsReadOnly = true,
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.NoWrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Background = BrushHex("#0B1018"),
+                Foreground = BrushHex("#CBD5E1"),
+                BorderBrush = BrushHex("#24324A"),
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11,
+                Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            stack.Children.Add(_repPreviewBox);
+
+            var consentBorder = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                Background = BrushHex("#0F1D18"),
+                BorderBrush = BrushHex("#1E4D3B"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            _repConsentChk = new CheckBox
+            {
+                Content = new TextBlock
+                {
+                    Text = "Autorizo compartilhar o perfil completo de hardware e as métricas sanitizadas dos logs de desempenho acima com o repositório do GTA6-XUMA.",
+                    Foreground = BrushHex("#D1FAE5"),
+                    FontFamily = new FontFamily("Segoe UI Semibold"),
+                    FontSize = 11.5,
+                    TextWrapping = TextWrapping.Wrap
+                },
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            _repConsentChk.Checked += (s, e) => UpdateReportButtonsState();
+            _repConsentChk.Unchecked += (s, e) => UpdateReportButtonsState();
+            consentBorder.Child = _repConsentChk;
+            stack.Children.Add(consentBorder);
+
+            _repStatusText = new TextBlock
+            {
+                Text = "Marque a caixa de autorização acima para liberar o envio ao GitHub ou a exportação do pacote .ZIP.",
+                FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 11,
+                Foreground = BrushHex("#94A3B8"),
+                Margin = new Thickness(0, 0, 0, 12),
+                TextWrapping = TextWrapping.Wrap
+            };
+            stack.Children.Add(_repStatusText);
+
+            var btnDock = new DockPanel();
+            var leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
+
+            _repSendGitHubBtn = new Button
+            {
+                Height = 36,
+                Padding = new Thickness(14, 0, 14, 0),
+                Cursor = Cursors.Hand,
+                IsEnabled = false,
+                Content = new TextBlock { Text = "🚀  ENVIAR NO GITHUB", Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 11.5 }
+            };
+            _repSendGitHubBtn.Template = MakeRoundedButtonTemplate(7, "#22C55E", "#2AD668", "#16A34A");
+            _repSendGitHubBtn.Click += async (s, e) => await SendReportToGitHubAsync();
+            leftBtns.Children.Add(_repSendGitHubBtn);
+
+            _repExportZipBtn = new Button
+            {
+                Height = 36,
+                Padding = new Thickness(14, 0, 14, 0),
+                Margin = new Thickness(8, 0, 0, 0),
+                Cursor = Cursors.Hand,
+                IsEnabled = false,
+                Content = new TextBlock { Text = "💾  EXPORTAR PACOTE (.ZIP)", Foreground = Brushes.White, FontWeight = FontWeights.SemiBold, FontSize = 11.5 }
+            };
+            _repExportZipBtn.Template = MakeRoundedButtonTemplate(7, "#2563EB", "#3B82F6", "#1D4ED8");
+            _repExportZipBtn.Click += async (s, e) => await ExportReportZipAsync();
+            leftBtns.Children.Add(_repExportZipBtn);
+
+            _repCopyBtn = new Button
+            {
+                Height = 36,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(8, 0, 0, 0),
+                Cursor = Cursors.Hand,
+                IsEnabled = false,
+                Content = new TextBlock { Text = "📋 COPIAR", Foreground = BrushHex("#CBD5E1"), FontWeight = FontWeights.SemiBold, FontSize = 11.5 }
+            };
+            _repCopyBtn.Template = MakeRoundedButtonTemplate(7, "#1E293B", "#2E3F5C", "#151E2C");
+            _repCopyBtn.Click += (s, e) =>
+            {
+                if (_lastBundle != null && !string.IsNullOrEmpty(_lastBundle.Markdown))
+                {
+                    Clipboard.SetText(_lastBundle.Markdown);
+                    _repStatusText.Text = "✓ Relatório sanitizado copiado para a área de transferência!";
+                    _repStatusText.Foreground = BrushHex("#34D399");
+                }
+            };
+            leftBtns.Children.Add(_repCopyBtn);
+
+            DockPanel.SetDock(leftBtns, Dock.Left);
+            btnDock.Children.Add(leftBtns);
+
+            var closeRepBtn = new Button
+            {
+                Width = 96,
+                Height = 36,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Cursor = Cursors.Hand,
+                Content = new TextBlock { Text = "FECHAR", Foreground = BrushHex("#CBD5E1"), FontWeight = FontWeights.SemiBold, FontSize = 12 }
+            };
+            closeRepBtn.Template = MakeRoundedButtonTemplate(7, "#1E293B", "#2D3C54", "#151E2C");
+            closeRepBtn.Click += (s, e) => _reportOverlay.Visibility = Visibility.Collapsed;
+            DockPanel.SetDock(closeRepBtn, Dock.Right);
+            btnDock.Children.Add(closeRepBtn);
+
+            stack.Children.Add(btnDock);
+            modal.Child = stack;
+            overlay.Children.Add(modal);
+            return overlay;
+        }
+
+        private void UpdateReportButtonsState()
+        {
+            bool ok = _repConsentChk != null && _repConsentChk.IsChecked == true && _lastBundle != null;
+            if (_repSendGitHubBtn != null) _repSendGitHubBtn.IsEnabled = ok;
+            if (_repExportZipBtn != null) _repExportZipBtn.IsEnabled = ok;
+            if (_repCopyBtn != null) _repCopyBtn.IsEnabled = ok;
+        }
+
+        private async void OpenReportOverlay()
+        {
+            _repConsentChk.IsChecked = false;
+            _repPreviewBox.Text = "Coletando dados de hardware e métricas do último log...";
+            _repStatusText.Text = "Aguardando geração da prévia sanitizada...";
+            _repStatusText.Foreground = BrushHex("#38BDF8");
+            _reportOverlay.Visibility = Visibility.Visible;
+            await RefreshReportPreviewAsync();
+        }
+
+        private async Task RefreshReportPreviewAsync()
+        {
+            string notes = _repNotesBox != null ? _repNotesBox.Text : "";
+            string summary = _activeProfileLabel != null ? _activeProfileLabel.Text : "";
+            var hw = _hwReport ?? new HardwareReport();
+            var cfg = _cfg;
+            var bundle = await Task.Run(() => PerformanceReportBuilder.Build(hw, cfg, summary, notes));
+            _lastBundle = bundle;
+            _repPreviewBox.Text = bundle.Markdown;
+            _repStatusText.Text = string.IsNullOrEmpty(bundle.LatestLogPath)
+                ? "Hardware coletado (nenhum log de gameplay encontrado ainda). Marque a caixa acima para liberar o envio."
+                : "Prévia pronta com hardware + métricas da última gameplay. Marque a caixa acima para autorizar e enviar.";
+            _repStatusText.Foreground = BrushHex("#94A3B8");
+            UpdateReportButtonsState();
+        }
+
+        private async Task SendReportToGitHubAsync()
+        {
+            if (_repConsentChk.IsChecked != true) return;
+            await RefreshReportPreviewAsync();
+            if (_lastBundle == null) return;
+
+            string repo = (_cfg.UpdateRepo ?? "").Trim().Trim('/');
+            if (string.IsNullOrEmpty(repo)) repo = AppMeta.DefaultUpdateRepo;
+            if (string.IsNullOrEmpty(repo)) repo = "yonsko-xuma/GTA6-XUMA";
+
+            try { Clipboard.SetText(_lastBundle.Markdown); } catch { }
+
+            string body = _lastBundle.Markdown;
+            bool truncated = false;
+            if (body.Length > 4800)
+            {
+                body = body.Substring(0, 4800) + "\n\n_(Relatório completo copiado na área de transferência — pressione Ctrl+V para substituir se desejar o texto inteiro)_";
+                truncated = true;
+            }
+
+            string url = "https://github.com/" + repo + "/issues/new?labels=performance-report&title=" +
+                Uri.EscapeDataString(_lastBundle.Title) + "&body=" + Uri.EscapeDataString(body);
+            try
+            {
+                Process.Start(url);
+                _repStatusText.Text = truncated
+                    ? "✓ Página do GitHub aberta e relatório completo copiado (Ctrl+V se quiser colar completo). Clique em 'Create' no GitHub!"
+                    : "✓ Página do GitHub aberta com tudo preenchido! Basta clicar em 'Create' (Enviar) no navegador.";
+                _repStatusText.Foreground = BrushHex("#34D399");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Erro ao abrir o navegador:\n" + ex.Message, "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private async Task ExportReportZipAsync()
+        {
+            if (_repConsentChk.IsChecked != true) return;
+            await RefreshReportPreviewAsync();
+            if (_lastBundle == null) return;
+
+            var dlg = new SaveFileDialog
+            {
+                Title = "Salvar Pacote de Diagnóstico GTA6-XUMA (.zip)",
+                Filter = "Arquivo ZIP (*.zip)|*.zip",
+                FileName = string.Format("GTA6-XUMA_Diagnostico_{0:yyyyMMdd-HHmm}.zip", DateTime.Now)
+            };
+            if (dlg.ShowDialog() != true) return;
+
+            string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "gta6-xuma-rep-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            try
+            {
+                Directory.CreateDirectory(tmp);
+                File.WriteAllText(System.IO.Path.Combine(tmp, "relatorio.md"), _lastBundle.Markdown, Encoding.UTF8);
+                if (!string.IsNullOrEmpty(_lastBundle.SanitizedSettings))
+                    File.WriteAllText(System.IO.Path.Combine(tmp, "victory-settings-sanitizado.txt"), _lastBundle.SanitizedSettings, Encoding.UTF8);
+                if (!string.IsNullOrEmpty(_lastBundle.SanitizedLogTail))
+                    File.WriteAllText(System.IO.Path.Combine(tmp, "ultimo-log-trecho-sanitizado.log"), _lastBundle.SanitizedLogTail, Encoding.UTF8);
+
+                if (File.Exists(dlg.FileName)) File.Delete(dlg.FileName);
+                ZipFile.CreateFromDirectory(tmp, dlg.FileName, CompressionLevel.Optimal, false);
+                _repStatusText.Text = "✓ Pacote salvo em " + System.IO.Path.GetFileName(dlg.FileName) + "! Você pode arrastá-lo direto para a Issue no GitHub.";
+                _repStatusText.Foreground = BrushHex("#34D399");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Erro ao exportar pacote:\n" + ex.Message, "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+            }
         }
 
         private string FindActiveSavesDir()
