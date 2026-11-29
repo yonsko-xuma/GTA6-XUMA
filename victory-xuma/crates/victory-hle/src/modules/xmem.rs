@@ -140,6 +140,11 @@ const ADDRESS_32BIT: u64 = 4;
 const ALIGN_2M: u64 = 0x40;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+fn watch_placement_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_PLACEMENT").is_some_and(|v| v == "1"))
+}
 /// The last address bit the GPU's by-address directory reaches
 /// (`victory_shader::emit::MEMORY_PAGES` = 2^21 pages of 64 KiB = 128 GiB).
 /// Title memory above it is read as 0 by shaders that reach it by address
@@ -219,9 +224,13 @@ pub extern "system" fn XMemVirtualAlloc(
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
-    // A reservation can be watched at a title-chosen address too. Keep
-    // placeholder operations and explicit requests for write watching as asked.
-    let watch_placement = !constrained
+    // Title-placed reservations (base != NULL, e.g. Series S 3.97 GB pool at
+    // 0x2000000000) hang in kernel mode inside VirtualAlloc2 when forced to
+    // MEM_WRITE_WATCH on Windows 11 26H2 (build 26300), causing a permanent
+    // black/white screen at boot (upstream VIctory-NVIDIA #3023). Keep it off
+    // by default (as in 2026.11.28.03); `VICTORY_WATCH_PLACEMENT=1` opts in.
+    let watch_placement = watch_placement_enabled()
+        && !constrained
         && kind & MEM_RESERVE != 0
         && kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH) == 0;
     if constrained {
