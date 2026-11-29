@@ -3608,7 +3608,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     } else {
         idle_ms.clamp(4_000, 15_000)
     };
-    let cutoff = {
+    let sampled_ms = crate::sampled::evict_idle_ms(over_budget);
+    let (cutoff, sampled_cutoff) = {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
         // (At most a point a second: the sweep runs at every submission.)
         if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
@@ -3617,7 +3618,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         while ring.len() > 120 {
             ring.pop_front();
         }
-        frame_at(&ring, now_ms.saturating_sub(evict_idle_ms))
+        (
+            frame_at(&ring, now_ms.saturating_sub(evict_idle_ms)),
+            frame_at(&ring, now_ms.saturating_sub(sampled_ms)),
+        )
     };
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
@@ -3681,7 +3685,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if copies.is_empty() {
         return (0, 0);
     }
-    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let sampled_min_bytes = crate::sampled::evict_min_bytes();
+    let sampled_eligible: std::collections::HashSet<usize> = copies
+        .iter()
+        .filter(|&&(_, _, bytes)| bytes >= sampled_min_bytes)
+        .map(|&(at, ..)| at)
+        .collect();
+    let (slots, kept, blocked, cold) =
+        crate::descriptor::evictable_slots(&raws, frame, cutoff, sampled_cutoff, &sampled_eligible);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);

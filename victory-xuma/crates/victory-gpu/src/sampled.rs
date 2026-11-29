@@ -127,15 +127,86 @@ fn used_words_for(null: u32) -> usize {
     slots.div_ceil(32).next_multiple_of(4 * PARTS).min(SAMPLED_MARKS as usize)
 }
 
-/// With `VICTORY_SAMPLED_EVICT=1` (and the marks): slot eviction lets go
-/// of textures picked by index that no shader marked within its idle time
-/// (`crate::descriptor::evictable_slots`), and a slot of theirs a shader
-/// reads again is queued as a title write (see [`evicted`]).
+/// Live-switchable sampled-slot eviction mode (`VICTORY_SAMPLED_EVICT`):
+/// - `0` (`"0"` / `"off"`): disabled
+/// - `1` (`""` / `"auto"`): enabled automatically on `<= 10 GiB` VRAM cards
+///   (with 25 s idle window + `>= 256 KiB` size guard to avoid foliage flicker)
+/// - `2` (`"1"` / `"on"`): enabled on all GPUs
+static EVICT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+fn parse_evict_mode(raw: Option<&str>) -> u8 {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => 0,
+        Some("1" | "on" | "true" | "all") => 2,
+        _ => 1,
+    }
+}
+
+pub(crate) fn set_live_evict(value: &str) {
+    let mode = parse_evict_mode(Some(value));
+    EVICT_MODE.store(mode, Relaxed);
+    tracing::info!(mode, raw = value, "VICTORY_SAMPLED_EVICT updated live");
+}
+
+fn evict_mode() -> u8 {
+    let cur = EVICT_MODE.load(Relaxed);
+    if cur != u8::MAX {
+        return cur;
+    }
+    let parsed = parse_evict_mode(std::env::var("VICTORY_SAMPLED_EVICT").ok().as_deref());
+    EVICT_MODE.store(parsed, Relaxed);
+    parsed
+}
+
+/// With `VICTORY_SAMPLED_EVICT=auto|1` (and the marks): slot eviction lets go
+/// of large (`>= 256 KiB`) textures picked by index that no shader marked within
+/// the long safety window (`crate::descriptor::evictable_slots`), and a slot of
+/// theirs a shader reads again is queued as a title write (see [`evicted`]).
 pub(crate) fn evict_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        victory_shader::emit::sampled_marks_on() && std::env::var_os("VICTORY_SAMPLED_EVICT").is_some_and(|v| v == "1")
+    if !victory_shader::emit::sampled_marks_on() {
+        return false;
+    }
+    match evict_mode() {
+        0 => false,
+        2 => true,
+        _ => {
+            // AUTO: enable on <= 10 GiB VRAM GPUs (e.g. 8 GB RTX 4060 Ti / 4060 / 3070)
+            // where 1.5-2.0 GB of unsampled bindless textures cause PCIe thrash & 12 FPS.
+            crate::host::host()
+                .and_then(|h| h.video_memory())
+                .is_some_and(|[budget, ..]| budget <= (10u64 << 30))
+        }
+    }
+}
+
+/// Minimum texture size (bytes) eligible for sampled bindless eviction
+/// (`VICTORY_SAMPLED_MIN_KB`, default `256` KiB). Protects small foliage/leaf,
+/// alpha, decal, LUT, and UI textures from ever being evicted and flickering.
+pub(crate) fn evict_min_bytes() -> u64 {
+    static MIN_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN_BYTES.get_or_init(|| {
+        std::env::var("VICTORY_SAMPLED_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256)
+            .clamp(0, 16_384)
+            << 10
     })
+}
+
+/// Minimum idle window (ms) before an unsampled bindless texture may be evicted
+/// (`VICTORY_SAMPLED_IDLE_MS`, default `25_000` ms, `15_000` ms when over budget).
+/// Far longer than the old 3 s cutoff so panning the camera never evicts visible foliage.
+pub(crate) fn evict_idle_ms(over_budget: bool) -> u64 {
+    static BASE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let base = *BASE_MS.get_or_init(|| {
+        std::env::var("VICTORY_SAMPLED_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(25_000)
+            .clamp(8_000, 110_000)
+    });
+    if over_budget { base.min(15_000) } else { base }
 }
 
 /// Slots picked by index that slot eviction put back to null, by index,

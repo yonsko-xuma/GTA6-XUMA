@@ -1986,6 +1986,8 @@ pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
+    sampled_cutoff: Option<u64>,
+    sampled_eligible: &std::collections::HashSet<usize>,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
@@ -1994,6 +1996,7 @@ pub(crate) fn evictable_slots(
     let mut other = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut sampled = std::collections::HashSet::new();
+    let s_cut = sampled_cutoff.unwrap_or(cutoff);
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2006,7 +2009,7 @@ pub(crate) fn evictable_slots(
                 if lately {
                     seen.insert(raw);
                 }
-                if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
+                if crate::sampled::sampled_since(index, s_cut).unwrap_or(true) {
                     sampled.insert(raw);
                 }
                 if ok || indexed {
@@ -2027,9 +2030,14 @@ pub(crate) fn evictable_slots(
         .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
-    let trusted = crate::sampled::evict_on();
+    let trusted = sampled_cutoff.is_some() && crate::sampled::evict_on();
     by_texture.retain(|raw, _| {
-        !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
+        !seen.contains(raw)
+            && (!blocked.contains(raw)
+                || trusted
+                    && !other.contains(raw)
+                    && !sampled.contains(raw)
+                    && raws.get(raw).is_some_and(|at| sampled_eligible.contains(at)))
     });
     (
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),

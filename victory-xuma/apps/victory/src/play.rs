@@ -131,8 +131,9 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SAMPLED_MARKS", "1"),
-    // Off (2026-11-28): textures it let go flickered on foliage in play.
-    ("VICTORY_SAMPLED_EVICT", "0"),
+    // Auto (GTA6-XUMA v2.5.0): safe bindless eviction on <=10 GB VRAM cards with
+    // 25s idle window + >=256 KiB size guard (avoids foliage flicker while reclaiming ~1.5-2 GB VRAM).
+    ("VICTORY_SAMPLED_EVICT", "auto"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     ("VICTORY_WINDOW_KB", "1024"),

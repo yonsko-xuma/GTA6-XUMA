@@ -446,10 +446,16 @@ const ITEMS: &[Item] = &[
         desc: ["HELD LEVELS USES ONLY 1.5GB VRAM CLEANLY!", "TILED MODE FRAGMENTS 64MB HEAPS & BLACK FACES.", "KEEP ON HELD (BEST) - NEEDS RESTART."],
     },
     Item {
+        tab: Tab::XumaMem, var: "VICTORY_SAMPLED_EVICT", label: "SMART VRAM EVICT",
+        values: &[("", "AUTO (8GB SAFE)"), ("1", "ON (ALL GPUS)"), ("0", "OFF")],
+        live: true,
+        desc: ["RECLAIMS ~1.5-2GB DEAD BINDLESS TEXTURES ON 8GB!", "25S IDLE + >=256KB GUARD: ZERO FOLIAGE FLICKER!", "APPLIES LIVE ON NEXT SWEEP!"],
+    },
+    Item {
         tab: Tab::XumaMem, var: "VICTORY_ALIAS_TARGETS", label: "RT VRAM ALIASING",
-        values: &[("", "ON (SAVES 1.5G)"), ("0", "OFF")],
+        values: &[("", "OFF (NO BLOCKS)"), ("1", "ON (SAVES 1.5G)")],
         live: false,
-        desc: ["ALIASES TRANSIENT G-BUFFERS/SHADOWS ON 64K", "PHYSICAL PAGES (SAVES 1-2 GB VRAM ON 8GB!).", "NEW IN 29.01 - KEEP ON! NEEDS RESTART (R)."],
+        desc: ["29.03 DEFAULT OFF TO AVOID BLOCK ARTIFACTS.", "SMART VRAM EVICT RECLAIMS VRAM CLEANLY INSTEAD.", "NEEDS RESTART (R)."],
     },
     Item {
         tab: Tab::XumaMem, var: "VICTORY_MAX_TEX_DIM", label: "MAX TEX RESOLUTION",
@@ -1230,6 +1236,7 @@ impl Menu {
             "VICTORY_AMBIENT_SPECULAR" => crate::ambient::set_live_specular(value),
             "VICTORY_AMBIENT_AIR" => crate::ambient::set_live_air(value),
             "VICTORY_VRS" => crate::draw::set_live_vrs(value),
+            "VICTORY_SAMPLED_EVICT" => crate::sampled::set_live_evict(value),
             "VICTORY_CONTROLS" => crate::set_live_controls_mode(value),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),

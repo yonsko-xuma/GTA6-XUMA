@@ -25,7 +25,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.4.0";
+        public const string Version = "2.5.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -4026,6 +4026,7 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_TEXTURE_CATCHUP=" + p.TexCatchup);
                 sb.AppendLine("VICTORY_SLOT_EVICT_PERCENT=" + p.EvictPct);
                 sb.AppendLine("VICTORY_SLOT_EVICT_LOW_PERCENT=" + p.EvictLowPct);
+                sb.AppendLine("VICTORY_SAMPLED_EVICT=auto");
                 sb.AppendLine("VICTORY_ALLOCATOR_TRIM=1");
                 sb.AppendLine("VICTORY_CARD_BUFFERS_MB=" + (p.Id == "series-s-720-12g-16g" ? "3584" : ""));
                 sb.AppendLine("VICTORY_TEXTURE_ROOM_PERCENT=" + p.RoomPct);
