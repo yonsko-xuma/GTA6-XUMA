@@ -25,7 +25,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.1.1";
+        public const string Version = "2.1.2";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -3257,7 +3257,10 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_SHADER_OPT=");
                 sb.AppendLine("VICTORY_WINDOW_KB=1024");
                 sb.AppendLine("VICTORY_WINDOW_TAILS=1");
-                sb.AppendLine("VICTORY_INPLACE=1");
+                sb.AppendLine("VICTORY_INPLACE=");
+                sb.AppendLine("VICTORY_CARD_BUFFERS_MIN_KB=512");
+                sb.AppendLine("VICTORY_COMMIT_FLOOR_MB=2048");
+                sb.AppendLine("VICTORY_PIPELINE_WAIT_MS=120");
                 sb.AppendLine("VICTORY_WC_BAR=");
                 sb.AppendLine("VICTORY_PORT_CONSTANTS=");
                 sb.AppendLine("VICTORY_CONTROLS=" + LauncherConfig.NormalizeChoice(_cfg.ControlsMode));
@@ -3284,6 +3287,9 @@ namespace Gta6XumaLauncher
                 string ctrlVal = LauncherConfig.NormalizeChoice(_cfg.ControlsMode);
                 string promptsVal = LauncherConfig.NormalizeChoice(_cfg.PromptsLayout);
 
+                bool isRtx50 = _hwReport != null && _hwReport.GpuName != null &&
+                    _hwReport.GpuName.ToUpperInvariant().IndexOf("RTX 50", StringComparison.Ordinal) >= 0;
+
                 for (int i = 0; i < lines.Count; i++)
                 {
                     string t = lines[i].TrimStart();
@@ -3301,6 +3307,19 @@ namespace Gta6XumaLauncher
                              string.Equals(t, "VICTORY_MENU_S_RES=540", StringComparison.OrdinalIgnoreCase))
                     {
                         lines[i] = "VICTORY_MENU_S_RES=720";
+                    }
+                    else if (string.Equals(t, "VICTORY_INPLACE=1", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Prevents 4-6 GB pinned RAM commit spikes that trigger 29.01 compilemem OOM/2 FPS stall
+                        lines[i] = "VICTORY_INPLACE=";
+                    }
+                    else if (!isRtx50 &&
+                             (string.Equals(t, "VICTORY_MENU_FRAMEGEN=3", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(t, "VICTORY_MENU_FRAMEGEN=4", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(t, "VICTORY_MENU_FRAMEGEN=5", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(t, "VICTORY_MENU_FRAMEGEN=6", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        lines[i] = "VICTORY_MENU_FRAMEGEN=2";
                     }
                 }
                 if (!setCtrl) lines.Add("VICTORY_CONTROLS=" + ctrlVal);

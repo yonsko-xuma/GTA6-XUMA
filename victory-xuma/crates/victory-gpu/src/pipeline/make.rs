@@ -586,8 +586,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
         // (A compile put off for memory is not waited for: nothing makes it
-        // until its pause is over.)
-        if !p.retry_waits() {
+        // until its pause is over, and once previously deferred we let workers
+        // compile it asynchronously instead of stalling every render frame for
+        // the full 500ms wait budget and collapsing gameplay to 2 FPS.)
+        let was_deferred = p.retry_at.load(Ordering::Relaxed) != 0;
+        if !p.retry_waits() && !was_deferred {
             if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it.
                 let began = Instant::now();

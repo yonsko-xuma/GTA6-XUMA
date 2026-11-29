@@ -65,7 +65,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // Not VICTORY_CARD_AWAKE (a compute job kept running between the submissions): measured in
     // the game it was slower, 17.4 frames a second against 19.0 on an RTX 4070 Ti SUPER, and it
     // held a menu back (#771). `--set VICTORY_CARD_AWAKE=1` turns it on.
-    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    // 512 KiB floor prevents 5000+ tiny buffer copies from consuming 4+ GB RAM / 1.4+ GB VRAM.
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "512"),
+    ("VICTORY_COMMIT_FLOOR_MB", "2048"),
+    ("VICTORY_PIPELINE_WAIT_MS", "120"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
