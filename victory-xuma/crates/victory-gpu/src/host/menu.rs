@@ -64,7 +64,7 @@ const COL_BTN_BG: [u8; 3] = [32, 32, 44];
 
 const CONFIRM_PRELOAD: &str = "PRESS P AGAIN: PRELOAD ALL SHADERS (~10GB FREE DISK)";
 const MFG: &str = "VICTORY_MFG_UNLOCKER";
-const S_MODES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
+const S_MODES: [(&str, &str); 2] = [("1080", "dlaa"), ("720", "quality")];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -127,17 +127,17 @@ const PRESETS: &[Preset] = &[
         entries: &[],
     },
     Preset {
-        name: "8GB VRAM + 16GB RAM (SERIES S 626P)",
+        name: "8GB VRAM + 16GB RAM (SERIES S 720P LEVE)",
         badge: "8G/16G",
         desc: [
-            "SERIES S 626P->1080P DLSS BALANCED + FG 2X.",
+            "SERIES S 720P->1080P DLSS QUALITY + FG 2X.",
             "EVICT 75% + ROOM 72% + 6MS PASS (POUPA RAM/VRAM).",
-            "IDEAL PARA 8GB VRAM E 16GB RAM SEM TRAVAMENTOS!",
+            "MINIMO 720P: EVITA ARTEFATOS AZUIS E BUGS VISUAIS!",
         ],
         entries: &[
             ("VICTORY_MENU_CONSOLE", "series-s"),
-            ("VICTORY_MENU_S_RES", "626"),
-            ("VICTORY_MENU_DLSS", "balanced"),
+            ("VICTORY_MENU_S_RES", "720"),
+            ("VICTORY_MENU_DLSS", "quality"),
             ("VICTORY_MENU_FRAMEGEN", "2"),
             ("VICTORY_MENU_FG_TYPE", "auto"),
             ("VICTORY_LEVELS_ON_DEMAND", "0"),
@@ -364,9 +364,9 @@ const ITEMS: &[Item] = &[
     },
     Item {
         tab: Tab::Video, var: "VICTORY_MENU_S_RES", label: "SERIES S RES",
-        values: &[("720", "720P (QUAL)"), ("626", "626P (BAL)"), ("1080", "1080P (DLAA)"), ("540", "540P (BLUR)")],
+        values: &[("720", "720P (MIN)"), ("1080", "1080P (DLAA)")],
         live: false,
-        desc: ["INTERNAL HEIGHT IN SERIES S (1080P OUT).", "720P IS SHARP; AVOID 540P (MUDDY TEXTURES).", "NEEDS RESTART (R)."],
+        desc: ["INTERNAL HEIGHT IN SERIES S (1080P OUT).", "MINIMO 720P (EVITA ARTEFATOS AZUIS E SUMICO).", "NEEDS RESTART (R)."],
     },
     Item {
         tab: Tab::Video, var: "VICTORY_MENU_RES", label: "SERIES X OUTPUT",
@@ -1555,7 +1555,7 @@ impl Menu {
         };
 
         let (preset_idx, short_name, reason) = if ram_gb <= 20 && est_vram_gb <= 8 {
-            (1, "8GB/16GB (SERIES S 626P)", "POUPA VRAM E RAM")
+            (1, "8GB/16GB (SERIES S 720P LEVE)", "POUPA VRAM E RAM")
         } else if ram_gb <= 20 {
             (2, "8GB/32GB (SERIES S 720P)", "LIMITADO PELA RAM (<=16G)")
         } else if est_vram_gb >= 16 {
@@ -1592,8 +1592,6 @@ impl Menu {
             }
         } else {
             match self.val_of("VICTORY_MENU_S_RES") {
-                "626" => "626P",
-                "540" => "540P",
                 "1080" => "1080P",
                 _ => "720P",
             }
@@ -1618,14 +1616,17 @@ impl Menu {
         let s_res = self.val_of("VICTORY_MENU_S_RES");
         let x_res = self.val_of("VICTORY_MENU_RES");
         let dlss = self.val_of("VICTORY_MENU_DLSS");
+        let room = self.val_of("VICTORY_TEXTURE_ROOM_PERCENT");
+        let evict = self.val_of("VICTORY_SLOT_EVICT_PERCENT");
         if console == "series-x" && x_res == "1440" && (dlss.is_empty() || dlss == "quality") {
             Some(4)
         } else if console == "series-x" && (x_res.is_empty() || x_res == "1080to1440") && dlss == "balanced" {
             Some(3)
-        } else if (console.is_empty() || console == "series-s") && s_res == "626" && dlss == "balanced" {
-            Some(1)
-        } else if (console.is_empty() || console == "series-s") && (s_res.is_empty() || s_res == "720") && (dlss.is_empty() || dlss == "quality") {
-            Some(2)
+        } else if (console.is_empty() || console == "series-s")
+            && (s_res.is_empty() || s_res == "720")
+            && (dlss.is_empty() || dlss == "quality")
+        {
+            if room == "72" || evict == "75" { Some(1) } else { Some(2) }
         } else {
             None
         }

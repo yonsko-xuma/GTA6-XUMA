@@ -25,7 +25,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.1.0";
+        public const string Version = "2.1.1";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -198,10 +198,10 @@ namespace Gta6XumaLauncher
 
             if (vramRounded <= 8 && ramRounded <= 20)
             {
-                r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Compacto)", vramRounded, ramRounded);
-                r.RecommendedPresetId = "series-s-626-16gb";
-                r.RecommendedTitle = "8GB VRAM + 16GB RAM · Series S 626p + FG 2X";
-                r.Reason = "Reduz pressão de VRAM (72%) e RAM para evitar travamentos em 16 GB (use arquivo de paginação de 32 GB+).";
+                r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Leve 720p)", vramRounded, ramRounded);
+                r.RecommendedPresetId = "series-s-720-16gb";
+                r.RecommendedTitle = "8GB VRAM + 16GB RAM · Series S 720p + FG 2X (Leve)";
+                r.Reason = "Mínimo 720p (sem artefatos azuis/objetos sumindo) com VRAM 72% e EVICT 75% para 16 GB RAM.";
             }
             else if (ramRounded <= 20)
             {
@@ -598,7 +598,7 @@ namespace Gta6XumaLauncher
                         string k = line.Substring(0, eq).Trim();
                         string v = line.Substring(eq + 1).Trim();
                         if (k == "GAME_EXE") cfg.GameExePath = v;
-                        else if (k == "PRESET") cfg.PresetId = v == "series-s-626-maxfps" ? "series-s-626-16gb" : v;
+                        else if (k == "PRESET") cfg.PresetId = (v == "series-s-626-maxfps" || v == "series-s-626-16gb") ? "series-s-720-16gb" : v;
                         else if (k == "GAMERTAG" && v.Length > 0) cfg.PlayerName = SanitizeGamertag(v);
                         else if (k == "CONTROLS") cfg.ControlsMode = NormalizeChoice(v);
                         else if (k == "PROMPTS") cfg.PromptsLayout = NormalizeChoice(v);
@@ -692,14 +692,14 @@ namespace Gta6XumaLauncher
         {
             new PresetSpec
             {
-                Id = "series-s-626-16gb",
-                Title = "8GB VRAM + 16GB RAM · Series S 626p + FG 2X",
-                Subtitle = "626p -> 1080p DLSS Balanced · EVICT 75% · ROOM 72% · Máxima Fluidez",
+                Id = "series-s-720-16gb",
+                Title = "8GB VRAM + 16GB RAM · Series S 720p + FG 2X (Leve)",
+                Subtitle = "720p -> 1080p DLSS Quality · EVICT 75% · ROOM 72% · Mínimo 720p sem artefatos",
                 Badge = "8GB / 16GB",
                 ConsoleProfile = "series-s",
-                SeriesSRes = "626",
+                SeriesSRes = "720",
                 SeriesXRes = "1080to1440",
-                DlssMode = "balanced",
+                DlssMode = "quality",
                 FrameGen = "2",
                 TexPassMs = "6",
                 TexStageMs = "12",
@@ -2837,6 +2837,8 @@ namespace Gta6XumaLauncher
                 string xRes = vmap.ContainsKey("VICTORY_MENU_RES") ? vmap["VICTORY_MENU_RES"] : preset.SeriesXRes;
                 string dlss = vmap.ContainsKey("VICTORY_MENU_DLSS") ? vmap["VICTORY_MENU_DLSS"] : preset.DlssMode;
                 string fg = vmap.ContainsKey("VICTORY_MENU_FRAMEGEN") ? vmap["VICTORY_MENU_FRAMEGEN"] : preset.FrameGen;
+                string room = vmap.ContainsKey("VICTORY_TEXTURE_ROOM_PERCENT") ? vmap["VICTORY_TEXTURE_ROOM_PERCENT"] : preset.RoomPct;
+                string evict = vmap.ContainsKey("VICTORY_SLOT_EVICT_PERCENT") ? vmap["VICTORY_SLOT_EVICT_PERCENT"] : preset.EvictPct;
 
                 PresetSpec matched = null;
                 foreach (var p in PresetSpec.All)
@@ -2845,8 +2847,12 @@ namespace Gta6XumaLauncher
                     bool resOk = p.ConsoleProfile == "series-s"
                         ? string.Equals(sRes, p.SeriesSRes, StringComparison.OrdinalIgnoreCase)
                         : string.Equals(xRes, p.SeriesXRes, StringComparison.OrdinalIgnoreCase);
+                    bool memOk = p.ConsoleProfile != "series-s" ||
+                        (string.Equals(room, p.RoomPct, StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(evict, p.EvictPct, StringComparison.OrdinalIgnoreCase));
                     if (string.Equals(cProf, p.ConsoleProfile, StringComparison.OrdinalIgnoreCase) &&
                         resOk &&
+                        memOk &&
                         string.Equals(dlss, p.DlssMode, StringComparison.OrdinalIgnoreCase) &&
                         string.Equals(fg, p.FrameGen, StringComparison.OrdinalIgnoreCase))
                     {
@@ -3290,6 +3296,11 @@ namespace Gta6XumaLauncher
                     {
                         lines[i] = "VICTORY_PROMPTS=" + promptsVal;
                         setPrompts = true;
+                    }
+                    else if (string.Equals(t, "VICTORY_MENU_S_RES=626", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(t, "VICTORY_MENU_S_RES=540", StringComparison.OrdinalIgnoreCase))
+                    {
+                        lines[i] = "VICTORY_MENU_S_RES=720";
                     }
                 }
                 if (!setCtrl) lines.Add("VICTORY_CONTROLS=" + ctrlVal);

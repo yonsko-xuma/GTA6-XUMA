@@ -24,7 +24,7 @@ O **XUMA Stage 8 SDK** (`xuma/` — C++20, licença MIT, 100% clean-room) atua c
 
 ### 1. Launcher Gráfico (`GTA6-XUMA.exe` — WPF, Licença MIT)
 - **Analisador de Hardware Real (64-bit VRAM + RAM + CPU + GPU)**: recomenda automaticamente o perfil ideal para cada PC:
-  - `8 GB VRAM + 16 GB RAM` → Series S 626p + FG 2X (`EVICT 75%`, `ROOM 72%`)
+  - `8 GB VRAM + 16 GB RAM` → Series S 720p + FG 2X Leve (`EVICT 75%`, `ROOM 72%`, mínimo 720p sem artefatos)
   - `8 GB VRAM + 32 GB RAM` → Series S 720p Quality + FG 2X (`EVICT 80%`, `ROOM 78%`)
   - `10–12 GB VRAM` → Series X 1080p→1440p + FG 2X (`EVICT 85%`, `ROOM 82%`)
   - `16 GB+ VRAM Ultra` → Series X 1440p Quality + FG 2X (`EVICT 90%`, `ROOM 88%`)
