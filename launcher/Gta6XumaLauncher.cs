@@ -25,7 +25,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.2.0";
+        public const string Version = "2.2.1";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -46,6 +46,7 @@ namespace Gta6XumaLauncher
         public string Reason = "Equilíbrio ideal entre nitidez, VRAM e FPS.";
         public string FgAdvice = "DLSS FG 2X / FSR 3 Auto";
         public bool LowRamWarning = false;
+        public bool NeedsFsr3 = false;
     }
 
     public static class HardwareAnalyzer
@@ -187,10 +188,10 @@ namespace Gta6XumaLauncher
             bool isRtx40 = upperGpu.IndexOf("RTX 40", StringComparison.Ordinal) >= 0;
             bool isRtx = upperGpu.IndexOf("RTX", StringComparison.Ordinal) >= 0;
 
-            if (isRtx50) r.FgAdvice = "DLSS FG 2X–4X nativo";
-            else if (isRtx40) r.FgAdvice = "DLSS FG 2X nativo";
-            else if (isRtx) r.FgAdvice = "DLSS + FSR 3 FG 2X";
-            else r.FgAdvice = "Sem DLSS (upscaler nativo)";
+            if (isRtx50) { r.FgAdvice = "DLSS FG 2X–4X nativo"; r.NeedsFsr3 = false; }
+            else if (isRtx40) { r.FgAdvice = "DLSS FG 2X nativo"; r.NeedsFsr3 = false; }
+            else if (isRtx) { r.FgAdvice = "DLSS + AMD FSR 3 FG 2X"; r.NeedsFsr3 = true; }
+            else { r.FgAdvice = "Sem DLSS (upscaler nativo)"; r.NeedsFsr3 = false; }
 
             int vramRounded = (int)Math.Round(r.VramGb);
             int ramRounded = (int)Math.Round(r.RamGb);
@@ -201,14 +202,14 @@ namespace Gta6XumaLauncher
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Leve 720p)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-s-720-16gb";
                 r.RecommendedTitle = "8GB VRAM + 16GB RAM · Series S 720p + FG 2X (Leve)";
-                r.Reason = "Mínimo 720p (sem artefatos azuis/objetos sumindo) com VRAM 72% e EVICT 75% para 16 GB RAM.";
+                r.Reason = "Mínimo 720p com catchup de texturas ativo, 2 workers de shader (evita crash em 16 GB RAM) e VRAM 75%.";
             }
             else if (ramRounded <= 20)
             {
-                r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Limitado pela RAM)", vramRounded, ramRounded);
-                r.RecommendedPresetId = "series-s-720-quality";
-                r.RecommendedTitle = "8GB/32GB · Series S 720p Quality + FG 2X";
-                r.Reason = "Sua GPU tem folga, mas 16 GB de RAM pede perfil Series S para não estourar memória do sistema.";
+                r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (12GB+ / 16GB RAM)", vramRounded, ramRounded);
+                r.RecommendedPresetId = "series-s-720-12g-16g";
+                r.RecommendedTitle = "10–12GB+ VRAM + 16GB RAM · Series S 720p Quality + FG 2X";
+                r.Reason = "Aproveita sua folga de VRAM (82% / EVICT 85% / Catchup ON para texturas rápidas) mantendo RAM leve (2 workers) para 16 GB!";
             }
             else if (vramRounded >= 16)
             {
@@ -473,12 +474,12 @@ namespace Gta6XumaLauncher
             sb.AppendLine(string.Format("| **CPU** | {0} ({1} cores / {2} threads{3}) |",
                 hw.CpuName, string.IsNullOrEmpty(cpuCores) ? "?" : cpuCores, hw.Threads,
                 string.IsNullOrEmpty(cpuClock) ? "" : (" @ " + cpuClock + " MHz")));
-            sb.AppendLine(string.Format("| **RAM Física** | {0:0} GB total ({1:0.1} GB livres agora) |", hw.RamGb, freeRamGb));
-            sb.AppendLine(string.Format("| **Commit / Pagefile** | {0:0.1} GB limite ({1:0.1} GB livres) |", commitLimitGb, freeCommitGb));
+            sb.AppendLine(string.Format("| **RAM Física** | {0:0} GB total ({1:0.0} GB livres agora) |", hw.RamGb, freeRamGb));
+            sb.AppendLine(string.Format("| **Commit / Pagefile** | {0:0.0} GB limite ({1:0.0} GB livres) |", commitLimitGb, freeCommitGb));
             sb.AppendLine(string.Format("| **Sistema Operacional** | {0} (Build {1}) |",
                 string.IsNullOrEmpty(osCaption) ? Environment.OSVersion.ToString() : osCaption,
                 string.IsNullOrEmpty(osBuild) ? "?" : osBuild));
-            sb.AppendLine(string.Format("| **Disco / Cache** | Cache atual: {0:0.2} GB · Livre no disco: {1:0.1} GB |", cacheGb, freeDiskGb));
+            sb.AppendLine(string.Format("| **Disco / Cache** | Cache atual: {0:0.00} GB · Livre no disco: {1:0.0} GB |", cacheGb, freeDiskGb));
             sb.AppendLine();
 
             sb.AppendLine("### Perfil & Launcher");
@@ -487,18 +488,34 @@ namespace Gta6XumaLauncher
             sb.AppendLine("- **Recomendado pelo Analisador:** `" + hw.RecommendedTitle + "`");
             sb.AppendLine();
 
-            // Parse latest play log metrics
-            string logsDir = System.IO.Path.Combine(LauncherConfig.VictoryHome, "logs");
+            // Parse latest play log metrics (check %LOCALAPPDATA%\victory\logs AND %VICTORY_HOME%\logs, any *.log)
+            var logDirs = new List<string>();
+            logDirs.Add(System.IO.Path.Combine(LauncherConfig.VictoryHome, "logs"));
+            string envHome = Environment.GetEnvironmentVariable("VICTORY_HOME");
+            if (!string.IsNullOrEmpty(envHome))
+            {
+                string envLogs = System.IO.Path.Combine(envHome.Trim(), "logs");
+                if (!logDirs.Any(d => string.Equals(d, envLogs, StringComparison.OrdinalIgnoreCase)))
+                    logDirs.Add(envLogs);
+            }
+
             FileInfo latestLog = null;
             try
             {
-                if (Directory.Exists(logsDir))
+                var allLogs = new List<FileInfo>();
+                foreach (var ld in logDirs)
                 {
-                    latestLog = Directory.GetFiles(logsDir, "victory-nvidia-play-*.log")
-                        .Select(p => new FileInfo(p))
-                        .OrderByDescending(f => f.LastWriteTime)
-                        .FirstOrDefault();
+                    if (!Directory.Exists(ld)) continue;
+                    foreach (var p in Directory.GetFiles(ld, "*.log"))
+                    {
+                        var fi = new FileInfo(p);
+                        if (fi.Length > 0) allLogs.Add(fi);
+                    }
                 }
+                latestLog = allLogs
+                    .OrderByDescending(f => f.Name.StartsWith("victory-nvidia-play-", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                    .ThenByDescending(f => f.LastWriteTime)
+                    .FirstOrDefault();
             }
             catch { }
 
@@ -510,7 +527,7 @@ namespace Gta6XumaLauncher
             else
             {
                 bundle.LatestLogPath = latestLog.FullName;
-                sb.AppendLine(string.Format("- **Log analisado:** `{0}` ({1:0.1} MB · {2:dd/MM/yyyy HH:mm})",
+                sb.AppendLine(string.Format("- **Log analisado:** `{0}` ({1:0.0} MB · {2:dd/MM/yyyy HH:mm})",
                     latestLog.Name, latestLog.Length / (1024.0 * 1024.0), latestLog.LastWriteTime));
 
                 string xumaLine = "";
@@ -579,7 +596,7 @@ namespace Gta6XumaLauncher
                 }
 
                 if (thinCount > 0)
-                    sb.AppendLine(string.Format("- **VICTORY_THIN (tradução CPU):** média `{0:0.1} ms` · pico `{1:0.1} ms` ({2} amostras)", thinSum / thinCount, thinMax, thinCount));
+                    sb.AppendLine(string.Format("- **VICTORY_THIN (tradução CPU):** média `{0:0.0} ms` · pico `{1:0.0} ms` ({2} amostras)", thinSum / thinCount, thinMax, thinCount));
                 if (oomCount > 0)
                     sb.AppendLine(string.Format("- **Erros 0x8007000E (OOM):** `{0}` ocorrências", oomCount));
 
@@ -601,6 +618,38 @@ namespace Gta6XumaLauncher
                 foreach (var tl in tailQueue) tailSb.AppendLine(SanitizeText(tl));
                 bundle.SanitizedLogTail = tailSb.ToString();
             }
+
+            // Include sanitized crash log summary if any crash happened
+            try
+            {
+                string dataRoot = System.IO.Path.Combine(LauncherConfig.VictoryHome, "data");
+                if (Directory.Exists(dataRoot))
+                {
+                    var crashFiles = new List<FileInfo>();
+                    foreach (var td in Directory.EnumerateDirectories(dataRoot))
+                    {
+                        string cl = System.IO.Path.Combine(td, "crashes.log");
+                        if (File.Exists(cl)) crashFiles.Add(new FileInfo(cl));
+                        string tmpDir = System.IO.Path.Combine(td, "temp");
+                        if (Directory.Exists(tmpDir))
+                        {
+                            foreach (var cf in Directory.GetFiles(tmpDir, "*.crash.log"))
+                                crashFiles.Add(new FileInfo(cf));
+                        }
+                    }
+                    var newestCrash = crashFiles.Where(f => f.Length > 0).OrderByDescending(f => f.LastWriteTime).FirstOrDefault();
+                    if (newestCrash != null)
+                    {
+                        var crashLines = File.ReadAllLines(newestCrash.FullName).Reverse().Take(25).Reverse().ToArray();
+                        sb.AppendLine();
+                        sb.AppendLine(string.Format("### Último Crash Log (`{0}` · {1:dd/MM/yyyy HH:mm})", newestCrash.Name, newestCrash.LastWriteTime));
+                        sb.AppendLine("```text");
+                        foreach (var cln in crashLines) sb.AppendLine(SanitizeText(cln));
+                        sb.AppendLine("```");
+                    }
+                }
+            }
+            catch { }
 
             // Sanitized victory-settings.txt
             if (File.Exists(LauncherConfig.VictorySettingsPath))
@@ -971,19 +1020,39 @@ namespace Gta6XumaLauncher
             {
                 Id = "series-s-720-16gb",
                 Title = "8GB VRAM + 16GB RAM · Series S 720p + FG 2X (Leve)",
-                Subtitle = "720p -> 1080p DLSS Quality · EVICT 75% · ROOM 72% · Mínimo 720p sem artefatos",
+                Subtitle = "720p -> 1080p DLSS Quality · EVICT 78% · ROOM 75% · Catchup ON (2 workers)",
                 Badge = "8GB / 16GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
                 SeriesXRes = "1080to1440",
                 DlssMode = "quality",
                 FrameGen = "2",
-                TexPassMs = "6",
-                TexStageMs = "12",
-                TexCatchup = "0",
-                EvictPct = "75",
-                EvictLowPct = "66",
-                RoomPct = "72",
+                TexPassMs = "auto",
+                TexStageMs = "16",
+                TexCatchup = "1",
+                EvictPct = "78",
+                EvictLowPct = "68",
+                RoomPct = "75",
+                Specular = "",
+                IsCustom = false
+            },
+            new PresetSpec
+            {
+                Id = "series-s-720-12g-16g",
+                Title = "10–12GB+ VRAM + 16GB RAM · Series S 720p Quality + FG 2X",
+                Subtitle = "720p -> 1080p DLSS Quality · EVICT 85% · ROOM 82% · Texturas Rápidas p/ 16GB RAM",
+                Badge = "12GB / 16GB",
+                ConsoleProfile = "series-s",
+                SeriesSRes = "720",
+                SeriesXRes = "1080to1440",
+                DlssMode = "quality",
+                FrameGen = "2",
+                TexPassMs = "auto",
+                TexStageMs = "20",
+                TexCatchup = "1",
+                EvictPct = "85",
+                EvictLowPct = "76",
+                RoomPct = "82",
                 Specular = "",
                 IsCustom = false
             },
@@ -3634,11 +3703,27 @@ namespace Gta6XumaLauncher
         private void UpdateWizardDlssUi()
         {
             bool ok = IsDlssInstalled();
-            _wizDlssStatus.Text = ok
-                ? "✓ NVIDIA Streamline / DLSS + Frame Gen SDK instalado e pronto."
-                : "NVIDIA DLSS / Frame Gen SDK ainda não baixado (necessário para DLSS e FG 2X).";
-            _wizDlssStatus.Foreground = ok ? BrushHex("#34D399") : BrushHex("#FBBF24");
-            _wizDlssBtn.Visibility = ok ? Visibility.Collapsed : Visibility.Visible;
+            bool needsFsr = _hwReport != null && _hwReport.NeedsFsr3 && !IsFsrInstalled();
+            if (ok && !needsFsr)
+            {
+                _wizDlssStatus.Text = "✓ NVIDIA Streamline / DLSS + Frame Gen SDK instalado e pronto.";
+                _wizDlssStatus.Foreground = BrushHex("#34D399");
+                _wizDlssBtn.Visibility = Visibility.Collapsed;
+            }
+            else if (ok && needsFsr)
+            {
+                _wizDlssStatus.Text = "DLSS OK · RTX 20/30 precisa do AMD FSR 3 SDK (~30 MB) para Frame Generation funcionar.";
+                _wizDlssStatus.Foreground = BrushHex("#FBBF24");
+                _wizDlssBtn.Content = "⬇ BAIXAR AMD FSR 3 FG (~30 MB)";
+                _wizDlssBtn.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _wizDlssStatus.Text = "NVIDIA DLSS / Frame Gen SDK ainda não baixado (necessário para DLSS e FG 2X).";
+                _wizDlssStatus.Foreground = BrushHex("#FBBF24");
+                _wizDlssBtn.Content = "⬇ BAIXAR DLSS / FG SDK";
+                _wizDlssBtn.Visibility = Visibility.Visible;
+            }
             _wizDlssBtn.IsEnabled = true;
         }
 
@@ -3714,6 +3799,17 @@ namespace Gta6XumaLauncher
             return paths.Any(File.Exists);
         }
 
+        private bool IsFsrInstalled()
+        {
+            string[] paths = new[]
+            {
+                System.IO.Path.Combine(LauncherConfig.VictoryHome, "fidelityfx", "amd_fidelityfx_framegeneration_dx12.dll"),
+                System.IO.Path.Combine(_engineDir, "fidelityfx", "amd_fidelityfx_framegeneration_dx12.dll"),
+                System.IO.Path.Combine(_engineDir, "amd_fidelityfx_framegeneration_dx12.dll")
+            };
+            return paths.Any(File.Exists);
+        }
+
         private int CountCachedShaders()
         {
             try
@@ -3728,9 +3824,35 @@ namespace Gta6XumaLauncher
         private void RefreshReadinessCards()
         {
             bool dlss = IsDlssInstalled();
-            _cardDlssVal.Text = dlss ? "Instalado e Ativo ✓" : "Não instalado";
-            _cardDlssVal.Foreground = dlss ? BrushHex("#34D399") : BrushHex("#FBBF24");
-            _dlssInstallBtn.Visibility = dlss ? Visibility.Collapsed : Visibility.Visible;
+            bool fsr = IsFsrInstalled();
+            bool needsFsr = _hwReport != null && _hwReport.NeedsFsr3;
+
+            if (!dlss)
+            {
+                _cardDlssVal.Text = "DLSS não instalado";
+                _cardDlssVal.Foreground = BrushHex("#FBBF24");
+                ((TextBlock)_dlssInstallBtn.Content).Text = "BAIXAR DLSS SDK";
+                _dlssInstallBtn.Visibility = Visibility.Visible;
+            }
+            else if (needsFsr && !fsr)
+            {
+                _cardDlssVal.Text = "DLSS ✓ · FSR 3 FG faltando (RTX 20/30)";
+                _cardDlssVal.Foreground = BrushHex("#FBBF24");
+                ((TextBlock)_dlssInstallBtn.Content).Text = "BAIXAR FSR 3 FG";
+                _dlssInstallBtn.Visibility = Visibility.Visible;
+            }
+            else if (needsFsr && fsr)
+            {
+                _cardDlssVal.Text = "DLSS + FSR 3 FG Ativo ✓";
+                _cardDlssVal.Foreground = BrushHex("#34D399");
+                _dlssInstallBtn.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                _cardDlssVal.Text = "Instalado e Ativo ✓";
+                _cardDlssVal.Foreground = BrushHex("#34D399");
+                _dlssInstallBtn.Visibility = Visibility.Collapsed;
+            }
 
             int shaders = CountCachedShaders();
             double freeGb = DiskSpaceHelper.FreeCacheDriveGb();
@@ -3766,6 +3888,7 @@ namespace Gta6XumaLauncher
                 _cardGpuVal.Text = string.Format("{0}\n~{1:0} GB VRAM · {2}", report.GpuName, report.VramGb, report.FgAdvice);
                 _cardCpuVal.Text = string.Format("{0}\n{1:0} GB RAM · {2} Threads", report.CpuName, report.RamGb, report.Threads);
                 UpdateHardwareRecommendationUi();
+                RefreshReadinessCards();
             }));
         }
 
@@ -3912,6 +4035,9 @@ namespace Gta6XumaLauncher
                 var lines = File.ReadAllLines(LauncherConfig.VictorySettingsPath).ToList();
                 bool setCtrl = false;
                 bool setPrompts = false;
+                bool setCardBuf = false;
+                bool setCommitFloor = false;
+                bool setPipeWait = false;
                 string ctrlVal = LauncherConfig.NormalizeChoice(_cfg.ControlsMode);
                 string promptsVal = LauncherConfig.NormalizeChoice(_cfg.PromptsLayout);
 
@@ -3930,6 +4056,18 @@ namespace Gta6XumaLauncher
                     {
                         lines[i] = "VICTORY_PROMPTS=" + promptsVal;
                         setPrompts = true;
+                    }
+                    else if (t.StartsWith("VICTORY_CARD_BUFFERS_MIN_KB=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        setCardBuf = true;
+                    }
+                    else if (t.StartsWith("VICTORY_COMMIT_FLOOR_MB=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        setCommitFloor = true;
+                    }
+                    else if (t.StartsWith("VICTORY_PIPELINE_WAIT_MS=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        setPipeWait = true;
                     }
                     else if (string.Equals(t, "VICTORY_MENU_S_RES=626", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(t, "VICTORY_MENU_S_RES=540", StringComparison.OrdinalIgnoreCase))
@@ -3952,6 +4090,9 @@ namespace Gta6XumaLauncher
                 }
                 if (!setCtrl) lines.Add("VICTORY_CONTROLS=" + ctrlVal);
                 if (!setPrompts) lines.Add("VICTORY_PROMPTS=" + promptsVal);
+                if (!setCardBuf) lines.Add("VICTORY_CARD_BUFFERS_MIN_KB=512");
+                if (!setCommitFloor) lines.Add("VICTORY_COMMIT_FLOOR_MB=2048");
+                if (!setPipeWait) lines.Add("VICTORY_PIPELINE_WAIT_MS=120");
                 File.WriteAllLines(LauncherConfig.VictorySettingsPath, lines, Encoding.UTF8);
             }
             catch { }
@@ -3964,13 +4105,21 @@ namespace Gta6XumaLauncher
                 MessageBox.Show("Arquivo victory-xuma.exe não encontrado na pasta do launcher.", "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
-            ShowProgress("Baixando NVIDIA DLSS / Frame Generation SDK...", "Conectando ao repositório oficial da NVIDIA...", true, true);
+            bool installFsrOnly = IsDlssInstalled() && _hwReport != null && _hwReport.NeedsFsr3 && !IsFsrInstalled();
+            string subCmd = installFsrOnly ? "get-fsr" : "get-dlss";
+            string title = installFsrOnly
+                ? "Baixando AMD FSR 3 Frame Generation SDK (RTX 20/30)..."
+                : "Baixando NVIDIA DLSS / Frame Generation SDK...";
+            string sub = installFsrOnly
+                ? "Conectando ao pacote oficial do AMD FidelityFX FSR 3..."
+                : "Conectando ao repositório oficial da NVIDIA...";
+            ShowProgress(title, sub, true, true);
             try
             {
                 var psi = new ProcessStartInfo
                 {
                     FileName = _victoryExe,
-                    Arguments = "get-dlss",
+                    Arguments = subCmd,
                     WorkingDirectory = System.IO.Path.GetDirectoryName(_victoryExe),
                     UseShellExecute = false,
                     CreateNoWindow = true,
@@ -3990,10 +4139,11 @@ namespace Gta6XumaLauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Erro ao baixar DLSS SDK: " + ex.Message, "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show("Erro ao baixar SDK (" + subCmd + "): " + ex.Message, "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
             }
             HideProgress();
             RefreshReadinessCards();
+            UpdateWizardDlssUi();
         }
 
         private async Task RunWarmupAsync(bool fullPreload, bool launchAfter)
@@ -4331,7 +4481,7 @@ namespace Gta6XumaLauncher
                         {
                             _progressBar.IsIndeterminate = false;
                             _progressBar.Value = ev.ProgressPercentage;
-                            _statusSub.Text = string.Format("Baixando pacote ({0}% · {1:0.1} / {2:0.1} MB)...",
+                            _statusSub.Text = string.Format("Baixando pacote ({0}% · {1:0.0} / {2:0.0} MB)...",
                                 ev.ProgressPercentage, ev.BytesReceived / (1024.0 * 1024.0), Math.Max(1, ev.TotalBytesToReceive) / (1024.0 * 1024.0));
                         }));
                     };

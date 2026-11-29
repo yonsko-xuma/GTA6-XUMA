@@ -1614,14 +1614,21 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         crate::indirect::early();
-        let workers = worker_count_for(
+        let mut workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
         );
-        tracing::info!(workers, "pipeline workers");
+        // On <= 20 GB RAM systems (e.g. 16 GB RAM), 8+ parallel NVIDIA DXC/PTX
+        // compiles spike RAM/commit past Windows' 8 GiB shared GPU cap, causing
+        // 3 FPS pagefile thrash and first-cutscene crashes (Issue #1). Cap to 2
+        // unless the user explicitly set VICTORY_PIPELINE_WORKERS.
+        if std::env::var_os("VICTORY_PIPELINE_WORKERS").is_none() && crate::residency::small_host_ram() {
+            workers = workers.min(2);
+        }
+        tracing::info!(workers, small_ram = crate::residency::small_host_ram(), "pipeline workers");
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
         if compute_kept() > 0 {
             let cap = workers.saturating_sub(compute_kept()).max(1);

@@ -131,8 +131,8 @@ const PRESETS: &[Preset] = &[
         badge: "8G/16G",
         desc: [
             "SERIES S 720P->1080P DLSS QUALITY + FG 2X.",
-            "EVICT 75% + ROOM 72% + 6MS PASS (POUPA RAM/VRAM).",
-            "MINIMO 720P: EVITA ARTEFATOS AZUIS E BUGS VISUAIS!",
+            "EVICT 78% + ROOM 75% + CATCHUP ON (CARREGA TEXT.).",
+            "MINIMO 720P: EVITA ARTEFATOS E CRASH EM 16GB RAM!",
         ],
         entries: &[
             ("VICTORY_MENU_CONSOLE", "series-s"),
@@ -145,17 +145,17 @@ const PRESETS: &[Preset] = &[
             ("VICTORY_WAVE_FOLDED", ""),
             ("VICTORY_BVH_MISS", "1"),
             ("VICTORY_NAN_SCRUB", "1"),
-            ("VICTORY_TEXSPK_PASS_MS", "6"),
+            ("VICTORY_TEXSPK_PASS_MS", "auto"),
             ("VICTORY_CPU_PROFILE", "auto"),
-            ("VICTORY_TEXTURE_STAGE_MS", "12"),
-            ("VICTORY_TEXTURE_CATCHUP", "0"),
-            ("VICTORY_SLOT_EVICT_PERCENT", "75"),
-            ("VICTORY_SLOT_EVICT_LOW_PERCENT", "66"),
+            ("VICTORY_TEXTURE_STAGE_MS", "16"),
+            ("VICTORY_TEXTURE_CATCHUP", "1"),
+            ("VICTORY_SLOT_EVICT_PERCENT", "78"),
+            ("VICTORY_SLOT_EVICT_LOW_PERCENT", "68"),
             ("VICTORY_ALLOCATOR_TRIM", "1"),
             ("VICTORY_CARD_BUFFERS_MB", ""),
             ("VICTORY_CARD_BUFFERS_MIN_KB", "512"),
             ("VICTORY_INPLACE", ""),
-            ("VICTORY_TEXTURE_ROOM_PERCENT", "72"),
+            ("VICTORY_TEXTURE_ROOM_PERCENT", "75"),
             ("VICTORY_TEXTURE_NO_WAIT", "1"),
             ("VICTORY_STREAMLINE_PRESENT", "1"),
             ("VICTORY_AMBIENT", "0.8"),
@@ -1634,7 +1634,7 @@ impl Menu {
             && (s_res.is_empty() || s_res == "720")
             && (dlss.is_empty() || dlss == "quality")
         {
-            if room == "72" || evict == "75" { Some(1) } else { Some(2) }
+            if room == "75" || room == "72" || evict == "78" || evict == "75" { Some(1) } else { Some(2) }
         } else {
             None
         }
