@@ -1038,6 +1038,21 @@ fn store_waiting(library: &Library) {
 /// those pages pushed the title's own out, and its threads stalled on page
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
+/// Largest host pipeline library written to disk mid-gameplay, in bytes
+/// (`VICTORY_LIBRARY_PLAY_SAVE_MB`, default `256` MiB; ported from
+/// ProjectLeonida/mandy 1b830e2b, GPL-3.0). Larger libraries are saved cleanly
+/// at exit (`now == true`) so gameplay never stalls 5-9 s on disk serialization.
+fn in_play_save_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_PLAY_SAVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256)
+            .saturating_mul(1 << 20)
+    })
+}
+
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
@@ -1092,18 +1107,30 @@ pub(crate) fn save(now: bool) {
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
-            SAVING.store(true, Ordering::Relaxed);
-            let serialised = serialise(&library.library, &tmp, size);
-            SAVING.store(false, Ordering::Relaxed);
-            if let Err(e) = serialised {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                let _ = std::fs::remove_file(&tmp);
-                return;
+            if !now && (size as u64) > in_play_save_most() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        bytes = size,
+                        most = in_play_save_most(),
+                        "host pipeline library: skipping mid-play disk save (larger than VICTORY_LIBRARY_PLAY_SAVE_MB); exit save will write it"
+                    );
+                });
+                (0, None)
+            } else {
+                let _call = call("serialise", "the whole library");
+                SAVING.store(true, Ordering::Relaxed);
+                let serialised = serialise(&library.library, &tmp, size);
+                SAVING.store(false, Ordering::Relaxed);
+                if let Err(e) = serialised {
+                    tracing::warn!(error = %e, "host pipeline library not serialised");
+                    let _ = std::fs::remove_file(&tmp);
+                    return;
+                }
+                library.added.store(0, Ordering::Relaxed);
+                SAVED.store(size as u64, Ordering::Relaxed);
+                (size, lock)
             }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            (size, lock)
         }
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)

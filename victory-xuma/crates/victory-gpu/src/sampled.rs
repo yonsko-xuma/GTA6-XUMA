@@ -180,15 +180,17 @@ pub(crate) fn evict_on() -> bool {
 }
 
 /// Minimum texture size (bytes) eligible for sampled bindless eviction
-/// (`VICTORY_SAMPLED_MIN_KB`, default `256` KiB). Protects small foliage/leaf,
-/// alpha, decal, LUT, and UI textures from ever being evicted and flickering.
+/// (`VICTORY_SAMPLED_MIN_KB`, default `64` KiB). Under Smart Mip Ceiling (1024px)
+/// most world BC1/BC7 textures average ~67 KiB, so 64 KiB reclaims ~1.4 GB of
+/// dead bindless VRAM on 8 GB cards while keeping tiny `< 64 KiB` LUTs, UI icons,
+/// and alpha/noise micro-textures permanently immune (paired with 25s idle window).
 pub(crate) fn evict_min_bytes() -> u64 {
     static MIN_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN_BYTES.get_or_init(|| {
         std::env::var("VICTORY_SAMPLED_MIN_KB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .unwrap_or(64)
             .clamp(0, 16_384)
             << 10
     })

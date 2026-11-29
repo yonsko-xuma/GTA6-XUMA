@@ -252,9 +252,32 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
+/// The four `CS_MotionBlurDownSample*` compute shaders (from voidopcode/vilocity
+/// a0aa988 & ProjectLeonida/mandy, GPL-3.0). Skipping this first motion-blur pass
+/// makes later blur passes no-op cleanly (zero stale tiles), cuts GPU time, and
+/// removes blocky camera-turn smears at 12-25 FPS. Off by default unless
+/// `VICTORY_MOTION_BLUR=1`.
+const MOTION_BLUR_DOWNSAMPLE: [&str; 4] = [
+    "51e19585b4753814",
+    "aaabcd7a8ec90db8",
+    "9f3ecb8d133084bf",
+    "2a00e6082220d9a5",
+];
+
+fn motion_blur_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("VICTORY_MOTION_BLUR").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    shaders.iter().any(|s| MOTION_BLUR_DOWNSAMPLE.contains(&s.hash.as_str()))
+}
+
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
+    }
+    if motion_blur_left_out(shaders) {
+        return Some("CS_MotionBlurDownSample* left out (VICTORY_MOTION_BLUR=0)");
     }
     if water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves, left out (VICTORY_WATER_LIGHT=0)");

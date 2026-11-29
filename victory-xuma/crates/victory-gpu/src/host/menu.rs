@@ -449,7 +449,7 @@ const ITEMS: &[Item] = &[
         tab: Tab::XumaMem, var: "VICTORY_SAMPLED_EVICT", label: "SMART VRAM EVICT",
         values: &[("", "AUTO (8GB SAFE)"), ("1", "ON (ALL GPUS)"), ("0", "OFF")],
         live: true,
-        desc: ["RECLAIMS ~1.5-2GB DEAD BINDLESS TEXTURES ON 8GB!", "25S IDLE + >=256KB GUARD: ZERO FOLIAGE FLICKER!", "APPLIES LIVE ON NEXT SWEEP!"],
+        desc: ["RECLAIMS ~1.5-2GB DEAD BINDLESS TEXTURES ON 8GB!", "25S IDLE + >=64KB GUARD: ZERO FOLIAGE FLICKER!", "APPLIES LIVE ON NEXT SWEEP!"],
     },
     Item {
         tab: Tab::XumaMem, var: "VICTORY_ALIAS_TARGETS", label: "RT VRAM ALIASING",
@@ -542,6 +542,12 @@ const ITEMS: &[Item] = &[
         values: &[("", "AUTO (TITLE)"), ("2x1", "BOOST 2X1 (+FPS)"), ("2x2", "BOOST 2X2 (MAX)"), ("0", "OFF")],
         live: true,
         desc: ["HARDWARE VARIABLE RATE SHADING ON RTX GPUS!", "AUTO FORWARDS CONSOLE VRS; 2X1/2X2 BOOSTS FPS.", "APPLIES LIVE ON NEXT FRAME!"],
+    },
+    Item {
+        tab: Tab::Graphics, var: "VICTORY_MOTION_BLUR", label: "MOTION BLUR",
+        values: &[("", "OFF (SHARP+FPS)"), ("1", "ON (CONSOLE)")],
+        live: false,
+        desc: ["SKIPS CS_MotionBlurDownSample* FOR EXTRA FPS", "AND REMOVES BLOCKY CAMERA-TURN SMEARS!", "NEEDS RESTART (R)."],
     },
     Item {
         tab: Tab::Graphics, var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST",

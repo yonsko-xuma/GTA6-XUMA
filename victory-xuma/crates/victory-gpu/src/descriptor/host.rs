@@ -5240,7 +5240,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, true);
         self.write_stride(index, 0);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 
