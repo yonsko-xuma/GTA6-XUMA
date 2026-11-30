@@ -26,7 +26,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.10.0";
+        public const string Version = "2.11.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -1212,7 +1212,7 @@ namespace Gta6XumaLauncher
             {
                 Id = "series-s-720-16gb",
                 Title = "8GB VRAM + 16GB RAM · Series S 720p Quality + FG 2X (Leve)",
-                Subtitle = "720p DLSS Quality · Visual FULL · EVICT 74% < ROOM 78% · Catchup ON (2 workers)",
+                Subtitle = "720p DLSS Quality · Visual FULL (sem VRS) · EVICT 74% < ROOM 78% · 2048 Shadows",
                 Badge = "8GB / 16GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
@@ -1227,7 +1227,7 @@ namespace Gta6XumaLauncher
                 RoomPct = "78",
                 Specular = "",
                 VrsMode = "",
-                ShadowMax = "",
+                ShadowMax = "2048",
                 SmallCull = "",
                 LodScale = "",
                 QuietWaits = "",
@@ -1262,7 +1262,7 @@ namespace Gta6XumaLauncher
             {
                 Id = "series-s-720-quality",
                 Title = "8GB VRAM + 32GB RAM · Series S 720p Quality + FG 2X",
-                Subtitle = "720p DLSS Quality · Visual FULL (sem serrilhado) · 29.05 · EVICT 74% < ROOM 80%",
+                Subtitle = "720p DLSS Quality · Visual FULL (sem VRS) · EVICT 74% < ROOM 80% · 2048 Shadows",
                 Badge = "8GB / 32GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
@@ -1277,7 +1277,7 @@ namespace Gta6XumaLauncher
                 RoomPct = "80",
                 Specular = "",
                 VrsMode = "",
-                ShadowMax = "",
+                ShadowMax = "2048",
                 SmallCull = "",
                 LodScale = "",
                 QuietWaits = "",
@@ -4600,12 +4600,11 @@ namespace Gta6XumaLauncher
                     else if (!string.Equals(_cfg.PresetId, "custom", StringComparison.OrdinalIgnoreCase) &&
                              (string.Equals(t, "VICTORY_VRS=2x1", StringComparison.OrdinalIgnoreCase) ||
                               string.Equals(t, "VICTORY_SHADOW_MAX=1024", StringComparison.OrdinalIgnoreCase) ||
-                              string.Equals(t, "VICTORY_SHADOW_MAX=2048", StringComparison.OrdinalIgnoreCase) ||
                               string.Equals(t, "VICTORY_SMALL_CULL=2.0", StringComparison.OrdinalIgnoreCase) ||
                               string.Equals(t, "VICTORY_LOD_SCALE=0.65", StringComparison.OrdinalIgnoreCase)))
                     {
-                        // v2.8.1: restore full visual fidelity (hair/railings/shadows/UI) on standard presets;
-                        // VRS/Shadow/Cull/LOD remain available as manual opt-in controls in F1 -> GRAPHICS.
+                        // v2.8.1+: keep full visual fidelity (hair/railings/UI) on standard presets;
+                        // 2048 shadows stay enabled on 8 GB presets (4x less VRAM than 4096 with crisp edges).
                         int eqIdx = lines[i].IndexOf('=');
                         if (eqIdx > 0) lines[i] = lines[i].Substring(0, eqIdx + 1);
                     }

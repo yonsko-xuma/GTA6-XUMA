@@ -1480,17 +1480,16 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     base
 }
 
-/// Maximum texture side length (in pixels) for large mipmapped world textures
-/// (`VICTORY_MAX_TEX_DIM`: `0`/`full` = native unlimited; `512`/`1024`/`2048` =
-/// explicit cap; unset/`auto` = `2048` with `ALIAS_TARGETS=1` or `1024` without
-/// on <= 7.5 GiB usable VRAM GPUs so 4K background mips don't push 8 GB GPUs
-/// over budget into WDDM PCIe paging).
+/// Live Smart Mip Ceiling (`u64::MAX` = uninitialized; `0` = unlimited/4K native;
+/// `256..=8192` = max pixel side length for large mipmapped world textures).
 #[cfg(windows)]
-fn max_tex_dim() -> u64 {
-    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        if let Ok(raw) = std::env::var("VICTORY_MAX_TEX_DIM") {
-            let s = raw.trim().to_ascii_lowercase();
+static LIVE_MAX_TEX_DIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(windows)]
+fn resolve_max_tex_dim(raw: Option<&str>) -> u64 {
+    if let Some(raw) = raw {
+        let s = raw.trim().to_ascii_lowercase();
+        if !s.is_empty() && s != "auto" {
             if s == "0" || s == "full" || s == "native" || s == "off" {
                 return 0;
             }
@@ -1498,29 +1497,63 @@ fn max_tex_dim() -> u64 {
                 return px.clamp(256, 8192);
             }
         }
-        let budget_mib = crate::host::host()
-            .and_then(|h| h.video_memory())
-            .map(|[budget, ..]| budget >> 20);
-        let cap = match budget_mib {
-            Some(b) if b <= 7_600 => {
-                if crate::alias_rt::on() {
-                    2048
-                } else {
-                    1024
-                }
+    }
+    let budget_mib = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map(|[budget, ..]| budget >> 20);
+    let cap = match budget_mib {
+        Some(b) if b <= 7_600 => {
+            if crate::alias_rt::on() {
+                2048
+            } else {
+                1024
             }
-            _ => 0,
-        };
-        if cap > 0 {
-            tracing::info!(
-                max_tex_dim = cap,
-                budget_mib = budget_mib.unwrap_or(0),
-                alias_rt = crate::alias_rt::on(),
-                "auto-enabled Smart Mip Ceiling for 8 GB VRAM headroom (set VICTORY_MAX_TEX_DIM=0 for native 4K)"
-            );
         }
-        cap
-    })
+        _ => 0,
+    };
+    if cap > 0 {
+        tracing::info!(
+            max_tex_dim = cap,
+            budget_mib = budget_mib.unwrap_or(0),
+            alias_rt = crate::alias_rt::on(),
+            "auto-enabled Smart Mip Ceiling for 8 GB VRAM headroom (set VICTORY_MAX_TEX_DIM=0 for native 4K)"
+        );
+    }
+    cap
+}
+
+/// Live F1 update for `VICTORY_MAX_TEX_DIM` (`""`/`"auto"`, `"2048"`, `"1024"`, `"512"`, `"0"`).
+#[cfg(windows)]
+pub(crate) fn set_live_max_tex_dim(value: &str) {
+    let cap = resolve_max_tex_dim(Some(value));
+    LIVE_MAX_TEX_DIM.store(cap, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        value,
+        max_tex_dim = cap,
+        "live F1: updated Smart Mip Ceiling (VICTORY_MAX_TEX_DIM); applies to incoming textures and on soft flush (F8)"
+    );
+}
+
+/// Maximum texture side length (in pixels) for large mipmapped world textures
+/// (`VICTORY_MAX_TEX_DIM`: `0`/`full` = native unlimited; `512`/`1024`/`2048` =
+/// explicit cap; unset/`auto` = `2048` with `ALIAS_TARGETS=1` or `1024` without
+/// on <= 7.5 GiB usable VRAM GPUs so 4K background mips don't push 8 GB GPUs
+/// over budget into WDDM PCIe paging).
+#[cfg(windows)]
+fn max_tex_dim() -> u64 {
+    let cur = LIVE_MAX_TEX_DIM.load(std::sync::atomic::Ordering::Relaxed);
+    if cur != u64::MAX {
+        return cur;
+    }
+    let raw = std::env::var("VICTORY_MAX_TEX_DIM").ok();
+    let cap = resolve_max_tex_dim(raw.as_deref());
+    let _ = LIVE_MAX_TEX_DIM.compare_exchange(
+        u64::MAX,
+        cap,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    LIVE_MAX_TEX_DIM.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Minimum mip level to keep for `desc` under [`max_tex_dim`]: keeps all
@@ -1556,15 +1589,16 @@ fn smart_mip_cap(desc: &ResourceDesc) -> u32 {
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 && (!held_only() || max_tex_dim() == 0) {
+    let cap = max_tex_dim();
+    if first == 0 && (!held_only() || cap == 0) {
         return placed_bytes(desc);
     }
-    type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
+    type Known = std::collections::HashMap<([u32; 14], u32, u64), Option<u64>>;
     thread_local! {
         static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
     }
     KNOWN.with(|known| {
-        *known.borrow_mut().entry((*desc, first)).or_insert_with(|| {
+        *known.borrow_mut().entry((*desc, first, cap)).or_insert_with(|| {
             let whole = placed_bytes(desc)?;
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };

@@ -578,6 +578,12 @@ const ITEMS: &[Item] = &[
         desc: ["HARDWARE VARIABLE RATE SHADING ON RTX GPUS!", "AUTO FORWARDS CONSOLE VRS; 2X1/2X2 BOOSTS FPS.", "APPLIES LIVE ON NEXT FRAME!"],
     },
     Item {
+        tab: Tab::Graphics, var: "VICTORY_MAX_TEX_DIM", label: "SMART MIP CAP (VRAM)",
+        values: &[("", "AUTO (SMART)"), ("2048", "2048 (HIGH)"), ("1024", "1024 (8GB BAL)"), ("512", "512 (MAX FPS)"), ("0", "OFF (4K NATIVE)")],
+        live: true,
+        desc: ["TRIMS GIANT 4K/2K WORLD TEXTURE MIP 0 TO CUT", "VRAM/PCIE SPILL ON 8-12 GB GPUS (UI/RT UNTOUCHED).", "APPLIES LIVE TO STREAMED TEXTURES (F8 FLUSHES)!"],
+    },
+    Item {
         tab: Tab::Graphics, var: "VICTORY_MOTION_BLUR", label: "MOTION BLUR",
         values: &[("", "OFF (SHARP+FPS)"), ("1", "ON (CONSOLE)")],
         live: false,
@@ -1333,6 +1339,7 @@ impl Menu {
             "VICTORY_AMBIENT_SPECULAR" => crate::ambient::set_live_specular(value),
             "VICTORY_AMBIENT_AIR" => crate::ambient::set_live_air(value),
             "VICTORY_VRS" => crate::draw::set_live_vrs(value),
+            "VICTORY_MAX_TEX_DIM" => crate::resource::set_live_max_tex_dim(value),
             "VICTORY_SAMPLED_EVICT" => crate::sampled::set_live_evict(value),
             "VICTORY_CONTROLS" => crate::set_live_controls_mode(value),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
