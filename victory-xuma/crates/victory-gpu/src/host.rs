@@ -693,10 +693,12 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (a, b) => a.or(b),
     };
     let ms = ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram());
-    // On 16 GB RAM PCs (Windows 8 GiB shared GPU ceiling), aggressively recycle
-    // idle host copies once they exceed 3 GiB so D3D12 upload buffers never hit
-    // 0x8007000E (E_OUTOFMEMORY) / GPU TDR (GTA6-XUMA Issue #2).
-    if crate::residency::small_host_ram() && crate::shadow::live_copies()[1] >= (3u64 << 30) {
+    // Aggressively recycle idle host copies once they exceed 3 GiB on 16 GB RAM PCs
+    // OR on 32 GB PCs when free RAM/commit headroom drops below 6 GiB, preventing
+    // 4.6+ GB of stale host copies from spilling into WDDM Shared GPU memory (PCIe thrash).
+    let pressured_copies = crate::shadow::live_copies()[1] >= (3u64 << 30)
+        && (crate::residency::small_host_ram() || effective.is_some_and(|avail| avail < (6u64 << 30)));
+    if pressured_copies {
         return ms.min(2_000);
     }
     ms
@@ -3801,7 +3803,7 @@ unsafe fn card_batch_pass(
 /// a fetch that finds nothing and loses no shader write.
 fn rehash_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -7491,16 +7493,43 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Check);
-                    // What the submission's shaders wrote, first.
-                    crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // Scope UAV barriers to the unique card buffers actually compared
+                    // instead of draining the entire GPU with a global UAV barrier.
+                    let mut seen_uav: Vec<*mut std::ffi::c_void> = Vec::new();
+                    let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                    for r in &plan.ranges {
+                        if !r.compared || r.span.pieces == 0 {
+                            continue;
+                        }
+                        let raw = r.shadow.buffer.as_raw();
+                        if !seen_uav.contains(&raw) {
+                            seen_uav.push(raw);
+                            uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(Some(r.shadow.buffer.clone())),
+                                    }),
+                                },
+                            });
+                        }
+                    }
+                    if uav_barriers.is_empty() {
+                        uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        });
+                    }
+                    crate::barstat::rb(list, &uav_barriers);
+                    for mut b in uav_barriers {
+                        std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                    }
                     let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
                     if card_batch() {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
@@ -12414,7 +12443,7 @@ fn refresh_front() -> bool {
 /// them, and each is sifted beside the others' copies.
 fn front_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRONT_SIFT").is_none_or(|v| v != "0"))
 }
 
 /// [`front_sift`]: the spans that may copy something, in their order.
@@ -13177,7 +13206,7 @@ impl Batch {
 /// them, and each is sifted beside the others' copies.
 fn flush_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FLUSH_SIFT").is_none_or(|v| v != "0"))
 }
 
 /// [`flush_sift`]: the refreshes that may copy something, in their order.

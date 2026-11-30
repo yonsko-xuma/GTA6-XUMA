@@ -26,7 +26,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.9.0";
+        public const string Version = "2.10.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -3011,6 +3011,28 @@ namespace Gta6XumaLauncher
                 Process.Start("explorer.exe", logs);
             };
             utilRow.Children.Add(openLogsBtn);
+
+            var openVmBtn = new Button
+            {
+                Height = 32,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(0, 0, 8, 6),
+                Cursor = Cursors.Hand,
+                ToolTip = LocaleHelper.T(
+                    "Abrir Memória Virtual (Pagefile) do Windows — recomendado: Inicial 16384 MB / Máximo 32768 MB",
+                    "Open Windows Virtual Memory (Pagefile) — recommended: Initial 16384 MB / Max 32768 MB",
+                    "Abrir Memoria Virtual (Pagefile) de Windows — recomendado: Inicial 16384 MB / Máximo 32768 MB"),
+                Content = new TextBlock
+                {
+                    Text = LocaleHelper.T("⚙ MEMÓRIA VIRTUAL", "⚙ VIRTUAL MEMORY", "⚙ MEMORIA VIRTUAL"),
+                    Foreground = BrushHex("#FDE68A"),
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold
+                }
+            };
+            openVmBtn.Template = MakeRoundedButtonTemplate(6, "#3B2611", "#573818", "#2B1B0C");
+            openVmBtn.Click += (s, e) => OpenWindowsVirtualMemorySettings();
+            utilRow.Children.Add(openVmBtn);
 
             var resetPresetBtn = new Button
             {
