@@ -26,7 +26,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.8.0";
+        public const string Version = "2.8.1";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -331,15 +331,15 @@ namespace Gta6XumaLauncher
             {
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Leve 720p)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-s-720-16gb";
-                r.RecommendedTitle = "8GB VRAM + 16GB RAM · Series S 720p + VRS 2X1 + FG 2X";
-                r.Reason = "720p + VRS 2x1 + Sombras 1024 + EVICT 74% < ROOM 78% + 2 workers (evita crash em 16 GB RAM).";
+                r.RecommendedTitle = "8GB VRAM + 16GB RAM · Series S 720p Quality + FG 2X (Leve)";
+                r.Reason = "Qualidade visual FULL (sem cortes de cabelo/sombras) + EVICT 74% < ROOM 78% + 2 workers para 16 GB RAM.";
             }
             else if (ramRounded <= 20)
             {
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (12GB+ / 16GB RAM)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-s-720-12g-16g";
                 r.RecommendedTitle = "10–12GB+ VRAM + 16GB RAM · Series S 720p Quality + FG 2X";
-                r.Reason = "Aproveita sua folga de VRAM (EVICT 76% < ROOM 82% / Catchup ON) mantendo RAM leve (2 workers) para 16 GB!";
+                r.Reason = "Qualidade FULL + folga de VRAM (EVICT 76% < ROOM 82% / Catchup ON) mantendo RAM leve (2 workers) para 16 GB!";
             }
             else if (vramRounded >= 16)
             {
@@ -353,14 +353,14 @@ namespace Gta6XumaLauncher
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Intermediário-Alto)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-x-1080-1440";
                 r.RecommendedTitle = "10-12GB VRAM · Series X 1080->1440p + FG 2X";
-                r.Reason = "Assets de Series X com Smart Evict 12GB, EVICT 76% < ROOM 84% e Residency Pin (evita queda de FPS!).";
+                r.Reason = "Assets de Series X em qualidade FULL com Smart Evict 12GB e EVICT 76% < ROOM 84%.";
             }
             else
             {
                 r.TierLabel = string.Format("{0} GB VRAM · {1} GB RAM (Recomendado 8GB)", vramRounded, ramRounded);
                 r.RecommendedPresetId = "series-s-720-quality";
-                r.RecommendedTitle = "8GB/32GB · Series S 720p + VRS 2X1 + Shadow 1024 + FG 2X";
-                r.Reason = "Texturas FULL nítidas + VRS 2x1 + Sombras 1024 + Cull 2.0 + EVICT 74% < ROOM 80% para máximo FPS em 8 GB!";
+                r.RecommendedTitle = "8GB/32GB · Series S 720p Quality + FG 2X";
+                r.Reason = "Fidelidade visual FULL (cabelo/bordas/sombras limpos) + Engine 29.05 + AMBIENT TILED + EVICT 74% < ROOM 80%!";
             }
 
             if (r.LowPagefileWarning)
@@ -1207,8 +1207,8 @@ namespace Gta6XumaLauncher
             new PresetSpec
             {
                 Id = "series-s-720-16gb",
-                Title = "8GB VRAM + 16GB RAM · Series S 720p + VRS 2X1 + FG 2X",
-                Subtitle = "720p DLSS Quality · VRS 2x1 · Shadow 1024 · EVICT 74% < ROOM 78% (2 workers)",
+                Title = "8GB VRAM + 16GB RAM · Series S 720p Quality + FG 2X (Leve)",
+                Subtitle = "720p DLSS Quality · Visual FULL · EVICT 74% < ROOM 78% · Catchup ON (2 workers)",
                 Badge = "8GB / 16GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
@@ -1222,10 +1222,10 @@ namespace Gta6XumaLauncher
                 EvictLowPct = "66",
                 RoomPct = "78",
                 Specular = "",
-                VrsMode = "2x1",
-                ShadowMax = "1024",
-                SmallCull = "2.0",
-                LodScale = "0.65",
+                VrsMode = "",
+                ShadowMax = "",
+                SmallCull = "",
+                LodScale = "",
                 QuietWaits = "",
                 IsCustom = false
             },
@@ -1233,7 +1233,7 @@ namespace Gta6XumaLauncher
             {
                 Id = "series-s-720-12g-16g",
                 Title = "10–12GB+ VRAM + 16GB RAM · Series S 720p Quality + FG 2X",
-                Subtitle = "720p -> 1080p DLSS Quality · EVICT 76% < ROOM 82% · Texturas Rápidas p/ 16GB RAM",
+                Subtitle = "720p -> 1080p DLSS Quality · Visual FULL · EVICT 76% < ROOM 82% · 16GB RAM",
                 Badge = "12GB / 16GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
@@ -1248,7 +1248,7 @@ namespace Gta6XumaLauncher
                 RoomPct = "82",
                 Specular = "",
                 VrsMode = "",
-                ShadowMax = "2048",
+                ShadowMax = "",
                 SmallCull = "",
                 LodScale = "",
                 QuietWaits = "",
@@ -1257,8 +1257,8 @@ namespace Gta6XumaLauncher
             new PresetSpec
             {
                 Id = "series-s-720-quality",
-                Title = "8GB VRAM + 32GB RAM · Series S 720p + VRS 2X1 + FG 2X",
-                Subtitle = "720p DLSS Quality · Texturas FULL · VRS 2x1 · Shadow 1024 · EVICT 74% < ROOM 80%",
+                Title = "8GB VRAM + 32GB RAM · Series S 720p Quality + FG 2X",
+                Subtitle = "720p DLSS Quality · Visual FULL (sem serrilhado) · 29.05 · EVICT 74% < ROOM 80%",
                 Badge = "8GB / 32GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
@@ -1272,10 +1272,10 @@ namespace Gta6XumaLauncher
                 EvictLowPct = "66",
                 RoomPct = "80",
                 Specular = "",
-                VrsMode = "2x1",
-                ShadowMax = "1024",
-                SmallCull = "2.0",
-                LodScale = "0.65",
+                VrsMode = "",
+                ShadowMax = "",
+                SmallCull = "",
+                LodScale = "",
                 QuietWaits = "",
                 IsCustom = false
             },
@@ -1283,7 +1283,7 @@ namespace Gta6XumaLauncher
             {
                 Id = "series-x-1080-1440",
                 Title = "10–12GB VRAM · Series X 1080p->1440p + FG 2X",
-                Subtitle = "1080p -> 1440p DLSS Balanced · Smart Evict 12GB · EVICT 76% < ROOM 84%",
+                Subtitle = "1080p -> 1440p DLSS Balanced · Visual FULL · Smart Evict 12GB · EVICT 76% < ROOM 84%",
                 Badge = "10–12GB+",
                 ConsoleProfile = "series-x",
                 SeriesSRes = "720",
@@ -1298,7 +1298,7 @@ namespace Gta6XumaLauncher
                 RoomPct = "84",
                 Specular = "",
                 VrsMode = "",
-                ShadowMax = "2048",
+                ShadowMax = "",
                 SmallCull = "",
                 LodScale = "",
                 QuietWaits = "",
@@ -4445,6 +4445,18 @@ namespace Gta6XumaLauncher
                     {
                         // v2.7.1 hotfix: QUIET_WAITS=1 caused black screen on boot/menus; clear legacy v2.7.0 setting
                         lines[i] = "VICTORY_QUIET_WAITS=";
+                    }
+                    else if (!string.Equals(_cfg.PresetId, "custom", StringComparison.OrdinalIgnoreCase) &&
+                             (string.Equals(t, "VICTORY_VRS=2x1", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(t, "VICTORY_SHADOW_MAX=1024", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(t, "VICTORY_SHADOW_MAX=2048", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(t, "VICTORY_SMALL_CULL=2.0", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(t, "VICTORY_LOD_SCALE=0.65", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        // v2.8.1: restore full visual fidelity (hair/railings/shadows/UI) on standard presets;
+                        // VRS/Shadow/Cull/LOD remain available as manual opt-in controls in F1 -> GRAPHICS.
+                        int eqIdx = lines[i].IndexOf('=');
+                        if (eqIdx > 0) lines[i] = lines[i].Substring(0, eqIdx + 1);
                     }
                     else if (!isRtx50 &&
                              (string.Equals(t, "VICTORY_MENU_FRAMEGEN=3", StringComparison.OrdinalIgnoreCase) ||
