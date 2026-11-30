@@ -76,6 +76,18 @@ fn patches_clzero() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").is_none_or(|v| v != "0"))
 }
 
+/// Whether `rdpru` (reading MPERF or APERF, `ecx` 0 or 1) is replaced in the title's code the
+/// first time it faults, by `rdtsc; nop` ([`RDPRU_PATCH`]): avoids a vectored exception trip
+/// into Windows every time the title reads its clock on Intel CPUs. On by default;
+/// `VICTORY_PATCH_RDPRU=0` emulates each time.
+fn patches_rdpru() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_RDPRU").is_none_or(|v| v != "0"))
+}
+
+/// `rdtsc; nop`, in place of `rdpru` (`0f 01 fd`).
+const RDPRU_PATCH: [u8; 3] = [0x0f, 0x31, 0x90];
+
 /// `jmp rel32` at `at` to `to`, if it reaches.
 pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
     let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
@@ -699,12 +711,26 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             ctx.EFlags = ctx.EFlags & !crate::crash::CMP_FLAGS | crate::crash::cmp_flags(ctx.Rax, end as u64);
         }
         ConsoleOnly::Rdpru => {
-            let mut v = 0i64;
-            // SAFETY: a valid out pointer.
-            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut v) };
-            let v = if ctx.Rcx as u32 <= 1 { v as u64 } else { 0 };
+            // MPERF (`ecx` 0) and APERF (1) as the time-stamp counter, which counts at the
+            // nominal rate as MPERF does: both the same, a core that keeps its frequency.
+            // SAFETY: no preconditions.
+            let tsc = unsafe { std::arch::x86_64::_rdtsc() };
+            let known = ctx.Rcx as u32 <= 1;
+            let v = if known { tsc } else { 0 };
             ctx.Rax = v & 0xFFFF_FFFF;
             ctx.Rdx = v >> 32;
+            // Without a prefix, so 3 bytes: replaced by `rdtsc; nop`, which does the same,
+            // and the next pass does not fault.
+            if code_len == 3
+                && known
+                && patches_rdpru()
+                // SAFETY: the title's code, where the instruction just faulted; `rdtsc`
+                // leaves the flags and every other register as the emulation does.
+                && unsafe { patch(rip, [code[0], code[1], code[2]], RDPRU_PATCH) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
         }
         ConsoleOnly::Rdpid(r) => {
             // SAFETY: no preconditions.

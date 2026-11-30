@@ -76,6 +76,9 @@ pub(crate) struct Pending {
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again.
     retry_at: AtomicU64,
+    /// Number of transient `E_OUTOFMEMORY` (`0x8007000E`) driver retries already
+    /// attempted for this pipeline (bounded by [`MAX_OOM_RETRIES`]).
+    oom_retries: AtomicU8,
     /// The first frame whose draw of this pass over the screen was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
     screen_dropped: AtomicU64,
@@ -398,6 +401,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
+            oom_retries: AtomicU8::new(0),
         }
     }
 
@@ -425,17 +429,26 @@ impl Pending {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() {
                 crate::memguard::take_deferred();
+                take_transient_oom();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
-                    Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
+                let (built, deferred, transient_oom) = match catch_unwind(AssertUnwindSafe(build)) {
+                    Ok(pipeline) => (pipeline, crate::memguard::take_deferred(), take_transient_oom()),
                     Err(_) => {
                         tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
                         crate::memguard::take_deferred();
-                        (None, false)
+                        take_transient_oom();
+                        (None, false, false)
                     }
                 };
-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                let retry_oom = built.is_none()
+                    && !deferred
+                    && transient_oom
+                    && self.oom_retries.load(Ordering::Relaxed) < MAX_OOM_RETRIES;
+                if retry_oom {
+                    let attempt = self.oom_retries.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.defer_oom(attempt);
+                } else if !settle(&self.made, built, deferred) && self.made.get().is_none() {
                     self.defer();
                 }
             }
@@ -449,6 +462,25 @@ impl Pending {
 /// How long a pipeline whose compile the memory guard put off waits before it
 /// is tried again.
 const RETRY_AFTER_MS: u64 = 1000;
+
+/// Maximum automatic retries for transient driver `E_OUTOFMEMORY` (`0x8007000E`)
+/// failures, and the backoff delay before retrying so commit pressure can subside.
+const MAX_OOM_RETRIES: u8 = 2;
+const OOM_RETRY_AFTER_MS: u64 = 2500;
+
+thread_local! {
+    static TRANSIENT_OOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes that the current thread's PSO creation failed with `E_OUTOFMEMORY` (`0x8007000E`)
+/// so [`Pending::make_with`] can schedule a bounded retry instead of permanently refusing it.
+pub(super) fn note_transient_oom() {
+    TRANSIENT_OOM.with(|f| f.set(true));
+}
+
+fn take_transient_oom() -> bool {
+    TRANSIENT_OOM.with(|f| f.replace(false))
+}
 
 /// Records what a build gave in `slot`, once: true if it was recorded. A build
 /// that gave nothing because the memory guard put off its compile (`deferred`)
@@ -482,6 +514,24 @@ impl Pending {
             );
         }
         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+    }
+
+    /// The driver returned transient `E_OUTOFMEMORY` (`0x8007000E`): schedule a
+    /// bounded retry after [`OOM_RETRY_AFTER_MS`] instead of permanently refusing.
+    fn defer_oom(&self, attempt: u8) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::warn!(
+                shaders = ?self.shaders,
+                attempt,
+                max = MAX_OOM_RETRIES,
+                so_far = n,
+                "host pipeline hit transient E_OUTOFMEMORY (0x8007000E): retrying in {OOM_RETRY_AFTER_MS} ms"
+            );
+        }
+        self.retry_at.store(crate::host::now_ms() + OOM_RETRY_AFTER_MS, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
     }
 }

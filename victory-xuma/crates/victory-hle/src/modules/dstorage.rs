@@ -910,9 +910,17 @@ fn scheduler() -> Option<&'static Scheduler> {
         // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
         // other programs' threads.
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
-        let workers = match number("VICTORY_DSTORAGE_WORKERS") {
-            Some(n) if n > 0 => n as usize,
-            _ => victory_gpu::off_the_frames_cores(),
+        let workers = match std::env::var("VICTORY_DSTORAGE_WORKERS").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("physical") => {
+                // Physical-core cap avoids SMT/HT contention during CPU zlib/BCPack decode.
+                victory_gpu::off_the_frames_cores().clamp(2, 8)
+            }
+            Some(v) => match v.parse::<i32>() {
+                Ok(n) if n > 0 => n as usize,
+                _ => victory_gpu::off_the_frames_cores().clamp(2, 8),
+            },
+            // Default: off-frame cores capped at 8 to prevent HT cache thrashing on 16-32T CPUs.
+            None => victory_gpu::off_the_frames_cores().clamp(2, 8),
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)
@@ -1315,16 +1323,34 @@ impl Lanes {
         }
     }
 
+    /// Opt-in oldest-sequence-first intra-class dispatch (`VICTORY_DSTORAGE_OLDEST_FIRST=1`).
+    /// Off by default so equal-class queues (e.g. high and real-time) share bandwidth fairly
+    /// by virtual byte clock without starving newer real-time submissions.
+    fn oldest_first() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_OLDEST_FIRST").is_some_and(|v| v == "1"))
+    }
+
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// its lane that has the oldest waiting request (or fewest bytes when
+    /// `VICTORY_DSTORAGE_OLDEST_FIRST=0`), if the staging buffer has room for
+    /// it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
+        let id = if Self::oldest_first() {
+            busy()
+                .filter(|(_, l)| l.class == class)
+                .filter_map(|(&id, l)| Some((l.reads.front()?.0, l.clock, id)))
+                .min()?
+                .2
+        } else {
+            busy()
+                .filter(|(_, l)| l.class == class)
+                .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+                .min()?
+                .2
+        };
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);

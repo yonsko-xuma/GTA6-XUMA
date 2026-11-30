@@ -26,7 +26,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.8.1";
+        public const string Version = "2.9.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -158,6 +158,7 @@ namespace Gta6XumaLauncher
         public int Threads = Environment.ProcessorCount;
         public double RamGb = 16.0;
         public double PagefileGb = 16.0;
+        public double CommitLimitGb = 32.0;
         public string TierLabel = "8 GB VRAM / 32 GB RAM";
         public string RecommendedPresetId = "series-s-720-quality";
         public string RecommendedTitle = "8GB/32GB · Series S 720p Quality + FG 2X";
@@ -292,6 +293,7 @@ namespace Gta6XumaLauncher
                     {
                         double totalVirtKb = Convert.ToDouble(obj["TotalVirtualMemorySize"]);
                         double totalPhysKb = Convert.ToDouble(obj["TotalVisibleMemorySize"]);
+                        r.CommitLimitGb = Math.Max(0.0, totalVirtKb / (1024.0 * 1024.0));
                         r.PagefileGb = Math.Max(0.0, (totalVirtKb - totalPhysKb) / (1024.0 * 1024.0));
                         break;
                     }
@@ -325,7 +327,9 @@ namespace Gta6XumaLauncher
             int vramRounded = (int)Math.Round(r.VramGb);
             int ramRounded = (int)Math.Round(r.RamGb);
             r.LowRamWarning = ramRounded <= 20;
-            r.LowPagefileWarning = r.PagefileGb < 8.0;
+            // GTA VI + D3D12 + NVIDIA DXC/PTX shader compiles peak at 32-44 GB total system commit.
+            // Flag low pagefile whenever < 16 GB or total commit limit < 48 GB (even on 32 GB RAM PCs).
+            r.LowPagefileWarning = r.PagefileGb < 16.0 || r.CommitLimitGb < 48.0;
 
             if (vramRounded <= 8 && ramRounded <= 20)
             {
@@ -1402,10 +1406,14 @@ namespace Gta6XumaLauncher
         private TextBlock _detectedInputText;
         private Ellipse _detectedInputDot;
 
-        // Hardware recommendation & Update banners
+        // Hardware recommendation, Pagefile Advisor & Update banners
         private TextBlock _hwRecTitleText;
         private TextBlock _hwRecSubText;
         private Button _hwApplyRecBtn;
+        private Border _pagefileBanner;
+        private TextBlock _pagefileBannerTitle;
+        private TextBlock _pagefileBannerSub;
+        private Button _pagefileOpenBtn;
         private Border _updateBanner;
         private TextBlock _updateBannerTitle;
         private TextBlock _updateBannerSub;
@@ -2073,6 +2081,74 @@ namespace Gta6XumaLauncher
             hwRecGrid.Children.Add(_hwApplyRecBtn);
             hwRecBar.Child = hwRecGrid;
             contentStack.Children.Add(hwRecBar);
+
+            // Windows Virtual Memory (Pagefile) Advisor Banner (shown when Pagefile < 16 GB or Commit < 48 GB)
+            _pagefileBanner = new Border
+            {
+                Visibility = Visibility.Collapsed,
+                CornerRadius = new CornerRadius(10),
+                Background = BrushHex("#2A1B0E"),
+                BorderBrush = BrushHex("#D97706"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 9, 14, 9),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            var pfGrid = new Grid();
+            pfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            pfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var pfLeft = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            _pagefileBannerTitle = new TextBlock
+            {
+                Text = LocaleHelper.T(
+                    "⚠  MEMÓRIA VIRTUAL (PAGEFILE) BAIXA — PODE CAUSAR TRAVADINHAS E ERROS 0x8007000E",
+                    "⚠  LOW WINDOWS PAGEFILE — MAY CAUSE STUTTERS AND 0x8007000E ERRORS",
+                    "⚠  MEMORIA VIRTUAL (PAGEFILE) BAJA — PUEDE CAUSAR TIRONES Y ERRORES 0x8007000E"),
+                FontFamily = new FontFamily("Segoe UI Semibold"),
+                FontSize = 11.5,
+                Foreground = BrushHex("#FBBF24")
+            };
+            _pagefileBannerSub = new TextBlock
+            {
+                Text = LocaleHelper.T(
+                    "Recomendado: 16–32 GB de Pagefile (Inicial 16384 MB / Máx 32768 MB) para evitar picos de Commit na cidade.",
+                    "Recommended: 16–32 GB Pagefile (Initial 16384 MB / Max 32768 MB) to prevent city commit spikes.",
+                    "Recomendado: 16–32 GB de Pagefile (Inicial 16384 MB / Máx 32768 MB) para evitar picos de Commit."),
+                FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 10.5,
+                Foreground = BrushHex("#FDE68A"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 0)
+            };
+            pfLeft.Children.Add(_pagefileBannerTitle);
+            pfLeft.Children.Add(_pagefileBannerSub);
+            Grid.SetColumn(pfLeft, 0);
+            pfGrid.Children.Add(pfLeft);
+
+            _pagefileOpenBtn = new Button
+            {
+                Height = 32,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(12, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = Cursors.Hand,
+                ToolTip = LocaleHelper.T(
+                    "Abre Opções de Desempenho do Windows → aba Avançado → Memória Virtual → Alterar → 16384 a 32768 MB → Definir → OK",
+                    "Opens Windows Performance Options → Advanced tab → Virtual Memory → Change → 16384 to 32768 MB → Set → OK",
+                    "Abre Opciones de Rendimiento de Windows → pestaña Opciones avanzadas → Memoria virtual → Cambiar → 16384 a 32768 MB"),
+                Content = new TextBlock
+                {
+                    Text = LocaleHelper.T("⚙  ABRIR MEMÓRIA VIRTUAL", "⚙  OPEN VIRTUAL MEMORY", "⚙  ABRIR MEMORIA VIRTUAL"),
+                    Foreground = Brushes.White,
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 11
+                }
+            };
+            _pagefileOpenBtn.Template = MakeRoundedButtonTemplate(6, "#D97706", "#F59E0B", "#B45309");
+            _pagefileOpenBtn.Click += (s, e) => OpenWindowsVirtualMemorySettings();
+            Grid.SetColumn(_pagefileOpenBtn, 1);
+            pfGrid.Children.Add(_pagefileOpenBtn);
+            _pagefileBanner.Child = pfGrid;
+            contentStack.Children.Add(_pagefileBanner);
 
             // Controller & HUD Layout Strip (Auto or Manual)
             var inputBar = new Border
@@ -3785,6 +3861,59 @@ namespace Gta6XumaLauncher
             {
                 _wizHwRecText.Text = string.Format("✨ Análise do seu PC ({0}): recomendamos \"{1}\". {2}",
                     _hwReport.TierLabel, _hwReport.RecommendedTitle, _hwReport.Reason);
+            }
+            if (_pagefileBanner != null)
+            {
+                if (_hwReport.LowPagefileWarning)
+                {
+                    bool critical = _hwReport.PagefileGb < 8.0 || _hwReport.CommitLimitGb < 36.0;
+                    _pagefileBanner.Background = BrushHex(critical ? "#2E1215" : "#2A1B0E");
+                    _pagefileBanner.BorderBrush = BrushHex(critical ? "#EF4444" : "#D97706");
+                    _pagefileBannerTitle.Foreground = BrushHex(critical ? "#FCA5A5" : "#FBBF24");
+                    _pagefileBannerTitle.Text = string.Format(
+                        LocaleHelper.T(
+                            "⚠  PAGEFILE DO WINDOWS BAIXO ({0:0.1} GB · Limite de Commit: {1:0.1} GB)",
+                            "⚠  LOW WINDOWS PAGEFILE ({0:0.1} GB · Commit Limit: {1:0.1} GB)",
+                            "⚠  PAGEFILE DE WINDOWS BAJO ({0:0.1} GB · Límite de Commit: {1:0.1} GB)"),
+                        _hwReport.PagefileGb, _hwReport.CommitLimitGb);
+                    _pagefileBannerSub.Text = LocaleHelper.T(
+                        "GTA VI + compilação de shaders NVIDIA chegam a 32–44 GB de Commit. Aumente o Pagefile para 16–32 GB (Inicial 16384 MB / Máx 32768 MB) para zerar stutters e erros 0x8007000E.",
+                        "GTA VI + NVIDIA shader compilation peaks at 32–44 GB Commit. Increase Pagefile to 16–32 GB (Initial 16384 MB / Max 32768 MB) to eliminate stutters and 0x8007000E errors.",
+                        "GTA VI + compilación de shaders NVIDIA llega a 32–44 GB de Commit. Aumenta el Pagefile a 16–32 GB (Inicial 16384 MB / Máx 32768 MB) para evitar tirones y errores 0x8007000E.");
+                    _pagefileBanner.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    _pagefileBanner.Visibility = Visibility.Collapsed;
+                }
+            }
+        }
+
+        private void OpenWindowsVirtualMemorySettings()
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "SystemPropertiesPerformance.exe",
+                    UseShellExecute = true
+                });
+                if (_statusSub != null)
+                {
+                    _statusSub.Text = LocaleHelper.T(
+                        "⚙ Memória Virtual aberta: Avançado → Memória Virtual → Alterar → Inicial 16384 MB / Máx 32768 MB → Definir → OK (reinicie o PC).",
+                        "⚙ Virtual Memory opened: Advanced → Virtual Memory → Change → Initial 16384 MB / Max 32768 MB → Set → OK (reboot PC).",
+                        "⚙ Memoria Virtual abierta: Opciones avanzadas → Memoria virtual → Cambiar → Inicial 16384 MB / Máx 32768 MB → Establecer → Aceptar.");
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    LocaleHelper.T(
+                        "Não foi possível abrir SystemPropertiesPerformance.exe automaticamente:\n",
+                        "Could not open SystemPropertiesPerformance.exe automatically:\n",
+                        "No se pudo abrir SystemPropertiesPerformance.exe automáticamente:\n") + ex.Message,
+                    "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
