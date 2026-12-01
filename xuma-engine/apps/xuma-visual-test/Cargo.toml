@@ -1,0 +1,17 @@
+[package]
+name = "xuma-visual-test"
+description = "XUMA Visual Integrity Verification Suite: golden-image calibration, format/sRGB/normal/barrier validation, and CPU vs Vulkan GPU detile PSNR/SSIM check."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xuma-render.workspace = true
+xuma-stream.workspace = true
+xuma-backend-vulkan.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

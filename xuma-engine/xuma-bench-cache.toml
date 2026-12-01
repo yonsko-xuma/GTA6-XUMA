@@ -1,0 +1,43 @@
+[[entries]]
+backend = "D3D12"
+gpu_name = "NVIDIA GeForce RTX 4060 Ti"
+driver_version = "d3d12"
+engine_version = "0.1.0"
+cpu_submit_ms = 0.27119687500000006
+gpu_exec_ms = 0.9584624999999998
+upload_ms = 0.9584624999999998
+detile_ms = 0.0
+peak_vram_mb = 12
+peak_ram_mb = 0
+
+[entries.frame_stats]
+sample_count = 64
+avg_ms = 0.9584625
+median_ms = 0.9565
+p95_ms = 1.036
+p99_ms = 1.1325
+one_percent_low_fps = 883.0022075055188
+avg_fps = 1043.3376371010863
+stutter_count = 0
+
+[[entries]]
+backend = "Vulkan"
+gpu_name = "NVIDIA GeForce RTX 4060 Ti"
+driver_version = "2604892160"
+engine_version = "0.1.0"
+cpu_submit_ms = 0.27499062499999993
+gpu_exec_ms = 0.9649171875
+upload_ms = 0.9649171875
+detile_ms = 0.0
+peak_vram_mb = 15
+peak_ram_mb = 0
+
+[entries.frame_stats]
+sample_count = 64
+avg_ms = 0.9649171874999999
+median_ms = 0.9701
+p95_ms = 1.0231999999999999
+p99_ms = 1.0694000000000001
+one_percent_low_fps = 935.1037965214138
+avg_fps = 1036.3583662458082
+stutter_count = 0

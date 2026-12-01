@@ -3241,6 +3241,25 @@ impl HostHeap {
     }
 }
 
+/// Upgrades standard trilinear and lower-anisotropy non-comparison samplers to 16x
+/// Anisotropic Filtering (`VICTORY_FORCE_AF16`, on by default) for crisp roads,
+/// walls, and signage at oblique angles without touching shadow PCF or point/UI samplers.
+fn apply_xuma_aniso16(desc: &mut D3D12_SAMPLER_DESC) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_FORCE_AF16")
+            .map(|v| v.trim() != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    });
+    if !on {
+        return;
+    }
+    if desc.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR || desc.Filter == D3D12_FILTER_ANISOTROPIC {
+        desc.Filter = D3D12_FILTER_ANISOTROPIC;
+        desc.MaxAnisotropy = 16;
+    }
+}
+
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
@@ -6716,17 +6735,19 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            apply_xuma_aniso16(&mut desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
+            let mut desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
+            apply_xuma_aniso16(&mut desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)

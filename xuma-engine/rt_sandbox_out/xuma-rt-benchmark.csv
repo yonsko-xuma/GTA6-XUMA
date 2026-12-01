@@ -1,0 +1,3 @@
+backend,mode,gpu_ms,cpu_ms,bvh_build_ms,bvh_update_ms,rt_dispatch_ms,denoiser_ms,vram_mb,ram_mb,ray_count,avg_ms,p95_ms,p99_ms,stutters
+D3D12,DXR_BVH+RT_MEDIUM,10.334,70.806,10.334,0.104,70.806,49.176,49,10659,377550,49.279,49.279,49.279,0
+VULKAN,VK_RT_BVH+RT_MEDIUM,1.892,70.806,1.892,0.050,70.806,49.176,52,10659,377550,49.226,49.226,49.226,0

@@ -41,6 +41,8 @@ mod memprobe;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+#[cfg(windows)]
+mod heap;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -62,6 +64,10 @@ mod heap_marks;
 pub mod heap_hooks;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub(crate) mod xamc;
+#[cfg(windows)]
+pub(crate) mod xuma_engine_bridge;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
 /// Controller access to the in-process settings menu.

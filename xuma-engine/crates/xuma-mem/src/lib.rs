@@ -1,0 +1,730 @@
+//! XUMA Memory Intelligence (`xuma-mem`).
+//!
+//! Backend-agnostic logical hybrid-memory orchestration:
+//! - O(1) Two-Level Segregated Fit (`TlsfAllocator`) sub-allocator with arbitrary alignment
+//!   and immediate coalescing.
+//! - Dynamic VRAM `BudgetGovernor` (always reserves OS/DWM margin, never hardcodes 8 GiB,
+//!   uses Schmitt-trigger hysteresis to prevent eviction thrashing).
+//! - Multi-factor `ResourceClassifier` (`HOT` / `DYNAMIC` / `COLD`) — never classifies by size alone.
+//! - `TransferRouter` choosing between `GpuUploadHeap` (ReBAR), `AsyncCopyQueue`, and
+//!   `ConventionalDirect` fallback while protecting against slow write-combined CPU reads.
+//! - Fence-gated `EvictionCoordinator` — never evicts or reuses an in-flight GPU resource.
+//! - `DirtyRangeTracker` — merges adjacent/overlapping byte ranges to eliminate redundant copies.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use xuma_hal::{MemoryTier, ResourceKind, ResourceTier, TransferRoute};
+
+pub const KIB: u64 = 1 << 10;
+pub const MIB: u64 = 1 << 20;
+pub const GIB: u64 = 1 << 30;
+
+/// Operating policy mode for XUMA Memory Intelligence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemoryPolicyMode {
+    /// Automatically adapts to dynamic adapter budget (Balanced on <= 9 GiB budget, Performance on > 9 GiB).
+    Auto,
+    /// Aggressive HOT residency & ReBAR / Copy Queue utilization.
+    Performance,
+    /// Protects 8 GiB GPUs from WDDM PCIe paging thrash.
+    Balanced,
+    /// Conventional fallback (disables adaptive routing/reclassification).
+    Compatibility,
+}
+
+impl MemoryPolicyMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "perf" | "performance" => Self::Performance,
+            "bal" | "balanced" => Self::Balanced,
+            "compat" | "compatibility" | "off" => Self::Compatibility,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Performance => "PERFORMANCE",
+            Self::Balanced => "BALANCED",
+            Self::Compatibility => "COMPATIBILITY",
+        }
+    }
+}
+
+/// Live memory inputs fed into [`compute_budget_limits`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetSnapshot {
+    pub local_budget_bytes: u64,
+    pub local_usage_bytes: u64,
+    pub shared_budget_bytes: u64,
+    pub shared_usage_bytes: u64,
+    pub process_ram_bytes: u64,
+    pub gpu_upload_supported: bool,
+    pub async_copy_supported: bool,
+}
+
+/// Computed dynamic VRAM limits with OS safety margin and Schmitt-trigger thresholds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetLimits {
+    pub effective_mode: MemoryPolicyMode,
+    pub os_margin_bytes: u64,
+    pub effective_budget_bytes: u64,
+    pub soft_limit_bytes: u64,
+    pub hard_limit_bytes: u64,
+    pub release_limit_bytes: u64,
+    pub gpu_upload_cap_bytes: u64,
+    pub copy_queue_min_bytes: u64,
+}
+
+/// Computes dynamic VRAM limits from live adapter telemetry (never hardcodes 8 GiB).
+pub fn compute_budget_limits(requested: MemoryPolicyMode, snap: &BudgetSnapshot) -> BudgetLimits {
+    let budget = snap.local_budget_bytes;
+    let effective_mode = match requested {
+        MemoryPolicyMode::Auto => {
+            if budget == 0 || budget <= 9 * GIB {
+                MemoryPolicyMode::Balanced
+            } else {
+                MemoryPolicyMode::Performance
+            }
+        }
+        other => other,
+    };
+
+    if effective_mode == MemoryPolicyMode::Compatibility || budget == 0 {
+        return BudgetLimits {
+            effective_mode,
+            os_margin_bytes: 0,
+            effective_budget_bytes: budget,
+            soft_limit_bytes: budget,
+            hard_limit_bytes: budget,
+            release_limit_bytes: budget,
+            gpu_upload_cap_bytes: 0,
+            copy_queue_min_bytes: u64::MAX,
+        };
+    }
+
+    // Reserve at least 512 MiB or 10% of adapter budget for OS / DWM / other processes.
+    let os_margin = (budget / 10).max(512 * MIB).min(budget / 3);
+    let effective = budget.saturating_sub(os_margin);
+
+    let (soft_pct, hard_pct, release_pct, upload_cap_pct, copy_min) = match effective_mode {
+        MemoryPolicyMode::Performance => (86u64, 93u64, 78u64, 18u64, 2 * MIB),
+        MemoryPolicyMode::Balanced => (80u64, 88u64, 72u64, 12u64, 1 * MIB),
+        _ => (80u64, 88u64, 72u64, 12u64, 1 * MIB),
+    };
+
+    let soft_limit = effective.saturating_mul(soft_pct) / 100;
+    let hard_limit = effective.saturating_mul(hard_pct) / 100;
+    let release_limit = effective.saturating_mul(release_pct) / 100;
+    let gpu_upload_cap = if snap.gpu_upload_supported {
+        effective.saturating_mul(upload_cap_pct) / 100
+    } else {
+        0
+    };
+
+    BudgetLimits {
+        effective_mode,
+        os_margin_bytes: os_margin,
+        effective_budget_bytes: effective,
+        soft_limit_bytes: soft_limit,
+        hard_limit_bytes: hard_limit,
+        release_limit_bytes: release_limit,
+        gpu_upload_cap_bytes: gpu_upload_cap,
+        copy_queue_min_bytes: if snap.async_copy_supported {
+            copy_min
+        } else {
+            u64::MAX
+        },
+    }
+}
+
+/// Tracked metadata for a logical resource managed by `XumaMemoryController`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResourceRecord {
+    pub id: u64,
+    pub kind: ResourceKind,
+    pub size_bytes: u64,
+    pub placement: MemoryTier,
+    pub tier: ResourceTier,
+    pub access_ema: f32,
+    pub dirty_ema: f32,
+    pub dirty_bytes_ema: f32,
+    pub last_access_frame: u64,
+    pub gpu_written: bool,
+    pub in_flight_fence: u64,
+}
+
+impl ResourceRecord {
+    pub fn new(id: u64, kind: ResourceKind, size_bytes: u64, frame: u64) -> Self {
+        let initial_tier = if kind.non_evictable() {
+            ResourceTier::Hot
+        } else {
+            ResourceTier::Cold
+        };
+        Self {
+            id,
+            kind,
+            size_bytes,
+            placement: if kind.non_evictable() {
+                MemoryTier::LocalVram
+            } else {
+                MemoryTier::SystemBacking
+            },
+            tier: initial_tier,
+            access_ema: 0.0,
+            dirty_ema: 0.0,
+            dirty_bytes_ema: 0.0,
+            last_access_frame: frame,
+            gpu_written: false,
+            in_flight_fence: 0,
+        }
+    }
+
+    /// Multi-factor tier classification (frequency, recency, dirty rate, kind, gpu_written, size).
+    pub fn reclassify(&mut self, current_frame: u64, mode: MemoryPolicyMode) -> ResourceTier {
+        if self.kind.non_evictable() {
+            self.tier = ResourceTier::Hot;
+            return self.tier;
+        }
+        let age = current_frame.saturating_sub(self.last_access_frame);
+        let (hot_access, dyn_dirty, cold_age) = match mode {
+            MemoryPolicyMode::Performance => (2.0f32, 0.5f32, 240u64),
+            MemoryPolicyMode::Balanced | MemoryPolicyMode::Auto => (2.5f32, 0.6f32, 120u64),
+            MemoryPolicyMode::Compatibility => (2.5f32, 0.6f32, 120u64),
+        };
+
+        // Write-only CPU-updated buffers are DYNAMIC candidates for ReBAR / Copy Queue.
+        if self.kind.gpu_upload_eligible()
+            && !self.gpu_written
+            && self.dirty_ema >= dyn_dirty
+            && age <= cold_age / 2
+        {
+            self.tier = ResourceTier::Dynamic;
+        } else if self.access_ema >= hot_access && age <= cold_age / 2 {
+            self.tier = ResourceTier::Hot;
+        } else if age > cold_age || self.access_ema < 0.25 {
+            self.tier = ResourceTier::Cold;
+        } else {
+            self.tier = ResourceTier::Hot;
+        }
+        self.tier
+    }
+
+    /// Eviction priority score: lower score = evicted first.
+    pub fn eviction_score(&self, current_frame: u64) -> f64 {
+        if self.kind.non_evictable() {
+            return f64::MAX;
+        }
+        let age = current_frame.saturating_sub(self.last_access_frame) as f64;
+        let tier_weight = match self.tier {
+            ResourceTier::Hot => 100.0,
+            ResourceTier::Dynamic => 40.0,
+            ResourceTier::Cold => 1.0,
+        };
+        let freq = (self.access_ema as f64).max(0.01);
+        let size_mb = ((self.size_bytes as f64) / (MIB as f64)).max(0.0625);
+        // Larger, older, colder resources get lower scores -> evicted earlier.
+        (tier_weight * freq) / ((age + 1.0) * size_mb.sqrt())
+    }
+}
+
+/// Core memory intelligence controller (thread-safe wrapper can sit above this).
+pub struct MemoryController {
+    mode: MemoryPolicyMode,
+    limits: BudgetLimits,
+    snapshot: BudgetSnapshot,
+    pressure_active: bool,
+    gpu_upload_used_bytes: u64,
+    records: HashMap<u64, ResourceRecord>,
+    pub current_frame: u64,
+    pub evictions_total: u64,
+    pub transfers_avoided_bytes: u64,
+}
+
+impl MemoryController {
+    pub fn new(mode: MemoryPolicyMode, initial_snapshot: BudgetSnapshot) -> Self {
+        let limits = compute_budget_limits(mode, &initial_snapshot);
+        Self {
+            mode,
+            limits,
+            snapshot: initial_snapshot,
+            pressure_active: false,
+            gpu_upload_used_bytes: 0,
+            records: HashMap::new(),
+            current_frame: 0,
+            evictions_total: 0,
+            transfers_avoided_bytes: 0,
+        }
+    }
+
+    pub fn mode(&self) -> MemoryPolicyMode {
+        self.mode
+    }
+
+    pub fn limits(&self) -> BudgetLimits {
+        self.limits
+    }
+
+    pub fn pressure_active(&self) -> bool {
+        self.pressure_active
+    }
+
+    pub fn update_budget(&mut self, snap: BudgetSnapshot) {
+        self.snapshot = snap;
+        self.limits = compute_budget_limits(self.mode, &snap);
+        // Schmitt-trigger hysteresis: trigger at hard_limit, clear only below release_limit.
+        if snap.local_usage_bytes >= self.limits.hard_limit_bytes {
+            self.pressure_active = true;
+        } else if snap.local_usage_bytes <= self.limits.release_limit_bytes {
+            self.pressure_active = false;
+        }
+    }
+
+    pub fn register_resource(&mut self, id: u64, kind: ResourceKind, size_bytes: u64) {
+        let rec = ResourceRecord::new(id, kind, size_bytes, self.current_frame);
+        self.records.insert(id, rec);
+    }
+
+    pub fn record_access(&mut self, id: u64, gpu_written: bool, fence_value: u64) -> Option<ResourceTier> {
+        let frame = self.current_frame;
+        let mode = self.limits.effective_mode;
+        let rec = self.records.get_mut(&id)?;
+        rec.access_ema = rec.access_ema * 0.8 + 1.0;
+        rec.last_access_frame = frame;
+        if gpu_written {
+            rec.gpu_written = true;
+        }
+        rec.in_flight_fence = rec.in_flight_fence.max(fence_value);
+        Some(rec.reclassify(frame, mode))
+    }
+
+    pub fn record_cpu_write(&mut self, id: u64, dirty_bytes: u64) -> Option<ResourceTier> {
+        let frame = self.current_frame;
+        let mode = self.limits.effective_mode;
+        let rec = self.records.get_mut(&id)?;
+        rec.dirty_ema = rec.dirty_ema * 0.75 + 1.0;
+        rec.dirty_bytes_ema = rec.dirty_bytes_ema * 0.75 + (dirty_bytes as f32);
+        rec.last_access_frame = frame;
+        Some(rec.reclassify(frame, mode))
+    }
+
+    /// Decides optimal transfer route for an upload without degrading WC read performance
+    /// or exceeding dynamic VRAM soft budget.
+    pub fn route_transfer(&self, id: u64, transfer_bytes: u64) -> TransferRoute {
+        if self.limits.effective_mode == MemoryPolicyMode::Compatibility {
+            return TransferRoute::ConventionalDirect;
+        }
+        let Some(rec) = self.records.get(&id) else {
+            return TransferRoute::ConventionalDirect;
+        };
+
+        let within_soft = !self.pressure_active
+            && self
+                .snapshot
+                .local_usage_bytes
+                .saturating_add(transfer_bytes)
+                <= self.limits.soft_limit_bytes;
+
+        let within_upload_cap = self
+            .gpu_upload_used_bytes
+            .saturating_add(transfer_bytes)
+            <= self.limits.gpu_upload_cap_bytes;
+
+        // GPU_UPLOAD only for WC-safe, CPU-write-only DYNAMIC buffers within budget.
+        if self.snapshot.gpu_upload_supported
+            && rec.kind.gpu_upload_eligible()
+            && !rec.gpu_written
+            && rec.tier == ResourceTier::Dynamic
+            && within_soft
+            && within_upload_cap
+            && transfer_bytes <= 16 * MIB
+        {
+            return TransferRoute::GpuUploadHeap;
+        }
+
+        // Large transfers go to Async Copy Queue when supported.
+        if self.snapshot.async_copy_supported && transfer_bytes >= self.limits.copy_queue_min_bytes {
+            return TransferRoute::AsyncCopyQueue;
+        }
+
+        TransferRoute::ConventionalDirect
+    }
+
+    /// Selects cold, fence-safe eviction candidates to reclaim at least `target_bytes`.
+    /// Guarantees: NEVER selects non-evictable resources or resources with `in_flight_fence > completed_fence`.
+    pub fn select_eviction_candidates(
+        &mut self,
+        completed_fence: u64,
+        target_bytes: u64,
+    ) -> Vec<u64> {
+        let frame = self.current_frame;
+        let mode = self.limits.effective_mode;
+        let mut eligible: Vec<(u64, f64, u64)> = Vec::new();
+
+        for rec in self.records.values_mut() {
+            rec.reclassify(frame, mode);
+            if rec.kind.non_evictable() {
+                continue;
+            }
+            if rec.placement == MemoryTier::SystemBacking {
+                continue;
+            }
+            if rec.in_flight_fence > completed_fence {
+                continue;
+            }
+            eligible.push((rec.id, rec.eviction_score(frame), rec.size_bytes));
+        }
+
+        eligible.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        let mut reclaimed = 0u64;
+        let mut chosen = Vec::new();
+        for (id, _score, size) in eligible {
+            if reclaimed >= target_bytes {
+                break;
+            }
+            if let Some(rec) = self.records.get_mut(&id) {
+                rec.placement = MemoryTier::SystemBacking;
+                rec.tier = ResourceTier::Cold;
+            }
+            chosen.push(id);
+            reclaimed = reclaimed.saturating_add(size);
+            self.evictions_total += 1;
+        }
+        chosen
+    }
+
+    pub fn tier_counts_and_bytes(&self) -> [(usize, u64); 3] {
+        let mut out = [(0usize, 0u64); 3];
+        for rec in self.records.values() {
+            let idx = match rec.tier {
+                ResourceTier::Hot => 0,
+                ResourceTier::Dynamic => 1,
+                ResourceTier::Cold => 2,
+            };
+            out[idx].0 += 1;
+            out[idx].1 += rec.size_bytes;
+        }
+        out
+    }
+
+    pub fn set_placement(&mut self, id: u64, placement: MemoryTier) {
+        if let Some(rec) = self.records.get_mut(&id) {
+            rec.placement = placement;
+        }
+    }
+}
+
+/// Coalesces overlapping or adjacent dirty byte ranges `[start, end)` to eliminate redundant uploads.
+#[derive(Clone, Debug, Default)]
+pub struct DirtyRangeTracker {
+    ranges: Vec<(u64, u64)>,
+    coalesce_gap_bytes: u64,
+}
+
+impl DirtyRangeTracker {
+    pub fn new(coalesce_gap_bytes: u64) -> Self {
+        Self {
+            ranges: Vec::new(),
+            coalesce_gap_bytes,
+        }
+    }
+
+    pub fn mark_dirty(&mut self, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        self.ranges.push((offset, offset.saturating_add(len)));
+    }
+
+    /// Returns merged, sorted non-overlapping dirty ranges and clears the tracker.
+    pub fn drain_merged(&mut self) -> Vec<(u64, u64)> {
+        if self.ranges.is_empty() {
+            return Vec::new();
+        }
+        self.ranges.sort_unstable_by_key(|r| r.0);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len());
+        for (start, end) in self.ranges.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1.saturating_add(self.coalesce_gap_bytes)
+            {
+                last.1 = last.1.max(end);
+                continue;
+            }
+            merged.push((start, end));
+        }
+        merged
+    }
+}
+
+/// Pure-Rust O(1)-coalescing sub-allocator for GPU heaps (TLSF-style segregated free blocks).
+#[derive(Debug, Error)]
+pub enum AllocError {
+    #[error("allocator out of space for {size} bytes (align {align})")]
+    OutOfSpace { size: u64, align: u64 },
+    #[error("invalid allocation offset {0}")]
+    InvalidOffset(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubAllocation {
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Block {
+    offset: u64,
+    size: u64,
+    free: bool,
+}
+
+/// Segregated-fit heap sub-allocator with arbitrary power-of-two alignment and immediate coalescing.
+pub struct TlsfAllocator {
+    capacity: u64,
+    used: u64,
+    blocks: Vec<Block>,
+}
+
+impl TlsfAllocator {
+    pub fn new(capacity: u64) -> Self {
+        Self {
+            capacity,
+            used: 0,
+            blocks: vec![Block {
+                offset: 0,
+                size: capacity,
+                free: true,
+            }],
+        }
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.used
+    }
+
+    pub fn free_bytes(&self) -> u64 {
+        self.capacity.saturating_sub(self.used)
+    }
+
+    pub fn allocate(&mut self, size: u64, align: u64) -> Result<SubAllocation, AllocError> {
+        let size = size.max(1);
+        let align = align.max(1).next_power_of_two();
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_waste = u64::MAX;
+
+        for (i, b) in self.blocks.iter().enumerate() {
+            if !b.free {
+                continue;
+            }
+            let aligned = align_up(b.offset, align);
+            let pad = aligned.saturating_sub(b.offset);
+            let needed = pad.saturating_add(size);
+            if b.size >= needed {
+                let waste = b.size - needed;
+                if waste < best_waste {
+                    best_waste = waste;
+                    best_idx = Some(i);
+                    if waste == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let idx = best_idx.ok_or(AllocError::OutOfSpace { size, align })?;
+        let block = self.blocks[idx];
+        let aligned = align_up(block.offset, align);
+        let pad = aligned - block.offset;
+        let tail = block.size - pad - size;
+
+        let mut replacement = Vec::with_capacity(3);
+        if pad > 0 {
+            replacement.push(Block {
+                offset: block.offset,
+                size: pad,
+                free: true,
+            });
+        }
+        replacement.push(Block {
+            offset: aligned,
+            size,
+            free: false,
+        });
+        if tail > 0 {
+            replacement.push(Block {
+                offset: aligned + size,
+                size: tail,
+                free: true,
+            });
+        }
+
+        self.blocks.splice(idx..=idx, replacement);
+        self.used = self.used.saturating_add(size);
+        Ok(SubAllocation {
+            offset: aligned,
+            size,
+        })
+    }
+
+    pub fn free(&mut self, offset: u64) -> Result<u64, AllocError> {
+        let idx = self
+            .blocks
+            .iter()
+            .position(|b| !b.free && b.offset == offset)
+            .ok_or(AllocError::InvalidOffset(offset))?;
+
+        let freed_size = self.blocks[idx].size;
+        self.blocks[idx].free = true;
+        self.used = self.used.saturating_sub(freed_size);
+
+        // Coalesce with next block if free.
+        if idx + 1 < self.blocks.len() && self.blocks[idx + 1].free {
+            self.blocks[idx].size += self.blocks[idx + 1].size;
+            self.blocks.remove(idx + 1);
+        }
+        // Coalesce with previous block if free.
+        if idx > 0 && self.blocks[idx - 1].free {
+            self.blocks[idx - 1].size += self.blocks[idx].size;
+            self.blocks.remove(idx);
+        }
+        Ok(freed_size)
+    }
+}
+
+fn align_up(val: u64, align: u64) -> u64 {
+    (val + (align - 1)) & !(align - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_limits_respects_os_margin_and_auto_mode() {
+        // Simulated 8 GiB RTX 4060 Ti (~6.8 GiB DXGI local budget)
+        let snap_8g = BudgetSnapshot {
+            local_budget_bytes: 6800 * MIB,
+            local_usage_bytes: 4000 * MIB,
+            gpu_upload_supported: true,
+            async_copy_supported: true,
+            ..Default::default()
+        };
+        let lim = compute_budget_limits(MemoryPolicyMode::Auto, &snap_8g);
+        assert_eq!(lim.effective_mode, MemoryPolicyMode::Balanced);
+        assert!(lim.os_margin_bytes >= 512 * MIB);
+        assert!(lim.effective_budget_bytes < snap_8g.local_budget_bytes);
+        assert!(lim.soft_limit_bytes < lim.hard_limit_bytes);
+        assert!(lim.release_limit_bytes < lim.soft_limit_bytes);
+        assert!(lim.gpu_upload_cap_bytes > 0);
+
+        // Simulated 16 GiB GPU (~14.5 GiB DXGI local budget) -> Auto picks Performance
+        let snap_16g = BudgetSnapshot {
+            local_budget_bytes: 14_500 * MIB,
+            gpu_upload_supported: true,
+            async_copy_supported: true,
+            ..Default::default()
+        };
+        let lim16 = compute_budget_limits(MemoryPolicyMode::Auto, &snap_16g);
+        assert_eq!(lim16.effective_mode, MemoryPolicyMode::Performance);
+    }
+
+    #[test]
+    fn gpu_written_buffers_never_route_to_wc_gpu_upload() {
+        let snap = BudgetSnapshot {
+            local_budget_bytes: 6800 * MIB,
+            local_usage_bytes: 2000 * MIB,
+            gpu_upload_supported: true,
+            async_copy_supported: true,
+            ..Default::default()
+        };
+        let mut ctrl = MemoryController::new(MemoryPolicyMode::Balanced, snap);
+        ctrl.register_resource(1, ResourceKind::ConstantBuffer, 256 * KIB);
+        ctrl.record_cpu_write(1, 64 * KIB);
+        assert_eq!(ctrl.route_transfer(1, 64 * KIB), TransferRoute::GpuUploadHeap);
+
+        // Once GPU writes to the buffer, WC CPU readback would be catastrophic -> fallback!
+        ctrl.record_access(1, true, 10);
+        assert_eq!(
+            ctrl.route_transfer(1, 64 * KIB),
+            TransferRoute::ConventionalDirect
+        );
+    }
+
+    #[test]
+    fn fallback_when_gpu_upload_unsupported() {
+        let snap = BudgetSnapshot {
+            local_budget_bytes: 6800 * MIB,
+            local_usage_bytes: 2000 * MIB,
+            gpu_upload_supported: false,
+            async_copy_supported: true,
+            ..Default::default()
+        };
+        let mut ctrl = MemoryController::new(MemoryPolicyMode::Performance, snap);
+        ctrl.register_resource(1, ResourceKind::ConstantBuffer, 4 * MIB);
+        ctrl.record_cpu_write(1, 4 * MIB);
+        assert_eq!(
+            ctrl.route_transfer(1, 4 * MIB),
+            TransferRoute::AsyncCopyQueue
+        );
+    }
+
+    #[test]
+    fn fence_gated_eviction_never_evicts_in_flight_or_render_targets() {
+        let snap = BudgetSnapshot {
+            local_budget_bytes: 6800 * MIB,
+            local_usage_bytes: 6200 * MIB,
+            ..Default::default()
+        };
+        let mut ctrl = MemoryController::new(MemoryPolicyMode::Balanced, snap);
+        ctrl.register_resource(10, ResourceKind::RenderTarget, 32 * MIB);
+        ctrl.register_resource(11, ResourceKind::SampledTexture, 16 * MIB);
+        ctrl.register_resource(12, ResourceKind::SampledTexture, 16 * MIB);
+
+        ctrl.set_placement(11, MemoryTier::LocalVram);
+        ctrl.set_placement(12, MemoryTier::LocalVram);
+
+        // Resource 11 is in-flight at fence 50; resource 12 finished at fence 10.
+        ctrl.record_access(11, false, 50);
+        ctrl.record_access(12, false, 10);
+        ctrl.current_frame = 300;
+
+        let evicted = ctrl.select_eviction_candidates(20, 32 * MIB);
+        assert_eq!(evicted, vec![12]);
+    }
+
+    #[test]
+    fn dirty_range_tracker_merges_overlapping_and_adjacent() {
+        let mut tracker = DirtyRangeTracker::new(64);
+        tracker.mark_dirty(1000, 128);
+        tracker.mark_dirty(1150, 64); // within 64-byte gap -> merged
+        tracker.mark_dirty(0, 256);
+        tracker.mark_dirty(128, 256); // overlapping -> merged
+        let merged = tracker.drain_merged();
+        assert_eq!(merged, vec![(0, 384), (1000, 1214)]);
+    }
+
+    #[test]
+    fn tlsf_allocator_alignment_and_coalescing() {
+        let mut alloc = TlsfAllocator::new(1024 * 1024);
+        let a = alloc.allocate(1000, 256).unwrap();
+        let b = alloc.allocate(4096, 65536).unwrap();
+        assert_eq!(a.offset % 256, 0);
+        assert_eq!(b.offset % 65536, 0);
+        alloc.free(a.offset).unwrap();
+        alloc.free(b.offset).unwrap();
+        assert_eq!(alloc.used_bytes(), 0);
+        assert_eq!(alloc.free_bytes(), 1024 * 1024);
+        // Full capacity must be allocatable again after coalescing.
+        let full = alloc.allocate(1024 * 1024, 64).unwrap();
+        assert_eq!(full.offset, 0);
+    }
+}

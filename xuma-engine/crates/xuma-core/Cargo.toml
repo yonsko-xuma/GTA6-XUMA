@@ -1,0 +1,21 @@
+[package]
+name = "xuma-core"
+description = "Backend-independent XUMA Graphics Engine Core: orchestrates HardwareProfile, Auto Backend Selector, Memory Intelligence, and Telemetry."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xuma-hal.workspace = true
+xuma-hw.workspace = true
+xuma-mem.workspace = true
+xuma-telemetry.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

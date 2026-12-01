@@ -785,6 +785,33 @@ fn sweep() {
     }
     uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| h.video_memory());
+    if let Some([local_budget, local_usage, shared_budget, shared_usage]) = video {
+        let mode = crate::xamc::mode();
+        let gpu_upload_supported = host().is_some_and(|h| h.mapped_card_memory());
+        let snap = crate::xamc::BudgetSnapshot {
+            dxgi_local_budget_bytes: local_budget,
+            dxgi_local_usage_bytes: local_usage,
+            dxgi_shared_budget_bytes: shared_budget,
+            dxgi_shared_usage_bytes: shared_usage,
+            process_ram_bytes: crate::xuma_bridge::proc_commit_bytes(),
+            gpu_upload_supported,
+        };
+        let frame = crate::frame::current();
+        let completed = FINISHED.load(Ordering::Relaxed);
+        crate::xamc::with_controller(|c| {
+            c.begin_frame(mode, frame, completed, snap);
+            c.log_if_due(mode);
+        });
+        crate::xuma_engine_bridge::on_frame_tick(
+            mode.as_str(),
+            local_budget,
+            local_usage,
+            shared_budget,
+            shared_usage,
+            snap.process_ram_bytes,
+            gpu_upload_supported,
+        );
+    }
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
@@ -14715,6 +14742,7 @@ impl Meter {
                 );
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
+            crate::xuma_engine_bridge::record_live_frame_stats(fps, ms, cpu, gpu, draws, dropped);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -14839,8 +14867,8 @@ impl Meter {
         let xuma = crate::xuma_bridge::title_bar_tag().unwrap_or_default();
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-XUMA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{xuma}"),
-            per => format!(" | VIctory-XUMA {fps:.0} fps (FG {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame{xuma}", fps * f64::from(per)),
+            1 => format!(" | XUMA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{xuma}"),
+            per => format!(" | XUMA {fps:.0} fps (FG {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame{xuma}", fps * f64::from(per)),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);

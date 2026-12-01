@@ -217,17 +217,34 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
+            crate::xamc::with_controller(|c| c.record_cache_lookup(None, true));
             return Some(spare.swap_remove(i));
         }
     }
+    crate::xamc::with_controller(|c| c.record_cache_lookup(None, false));
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let xamc_wants_bar = crate::xamc::mode() != crate::xamc::XamcMode::Compatibility
+        && std::env::var_os("VICTORY_SEND_BAR").as_deref() != Some(std::ffi::OsStr::new("0"))
+        && crate::xamc::with_controller(|c| {
+            c.route_transfer(crate::xamc::ResourceKind::ConstantBuffer, size, false)
+                == crate::xamc::TransferRoute::GpuUploadHeap
+        });
+    let use_bar = on_card() || xamc_wants_bar;
+    let mapped = if use_bar { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
-        Some(made) => made,
+        Some(made) => {
+            crate::xamc::with_controller(|c| {
+                c.record_transfer_metrics(crate::xamc::TransferRoute::GpuUploadHeap, size, 0, 0);
+            });
+            made
+        }
         None => {
             let (b, d, _) = host.upload_buffer_maybe_wb(size, writeback())?;
+            crate::xamc::with_controller(|c| {
+                c.record_transfer_metrics(crate::xamc::TransferRoute::ConventionalDirect, size, 0, 0);
+            });
             (b, d)
         }
     };

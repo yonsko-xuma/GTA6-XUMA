@@ -28,6 +28,7 @@ const VK_R: u16 = 0x52;
 const VK_P: u16 = 0x50;
 const VK_T: u16 = 0x54;
 const VK_X: u16 = 0x58;
+const VK_INSERT: u16 = 0x2D;
 
 const PANEL_W: u32 = 620;
 const PANEL_H: u32 = 380;
@@ -47,13 +48,13 @@ const VISIBLE_ROWS: usize = 11;
 const FOOTER_Y: u32 = 346;
 const FOOTER_H: u32 = 24;
 
-// RDR2-inspired palette (RGB8).
-const COL_BG: [u8; 3] = [14, 14, 20];
-const COL_CARD: [u8; 3] = [24, 24, 34];
-const COL_CARD_ALT: [u8; 3] = [20, 20, 29];
-const COL_BORDER: [u8; 3] = [56, 56, 74];
-const COL_CRIMSON: [u8; 3] = [204, 34, 44];
-const COL_CRIMSON_DARK: [u8; 3] = [52, 22, 28];
+// XUMA Pause-Menu native dark glass palette (RGB8).
+const COL_BG: [u8; 3] = [11, 13, 20];
+const COL_CARD: [u8; 3] = [18, 22, 32];
+const COL_CARD_ALT: [u8; 3] = [15, 18, 27];
+const COL_BORDER: [u8; 3] = [44, 56, 78];
+const COL_CRIMSON: [u8; 3] = [42, 205, 224];
+const COL_CRIMSON_DARK: [u8; 3] = [16, 48, 60];
 const COL_TEXT: [u8; 3] = [242, 242, 246];
 const COL_MUTED: [u8; 3] = [148, 150, 168];
 const COL_GREEN: [u8; 3] = [48, 206, 114];
@@ -419,6 +420,12 @@ const ITEMS: &[Item] = &[
     },
 
     // --- XUMA MEM (NEARLY ALL 100% LIVE!) ---
+    Item {
+        tab: Tab::XumaMem, var: "VICTORY_XAMC", label: "XUMA ADAPTIVE MEMORY",
+        values: &[("auto", "AUTO"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("compatibility", "COMPATIBILITY")],
+        live: true,
+        desc: ["XUMA ADAPTIVE CONTROLLER (HOT/DYN/COLD + REBAR).", "COMPATIBILITY = 100% V2.11.0 FALLBACK.", "APPLIES LIVE + LOGS [XUMA-UMA] TELEMETRY!"],
+    },
     Item {
         tab: Tab::XumaMem, var: "VICTORY_CPU_PROFILE", label: "AUTO CPU PROFILE",
         values: &[("auto", "AUTO ADAPT"), ("perf", "MAX P-CORES"), ("balanced", "BALANCED"), ("eco", "ECO LOW CPU")],
@@ -930,9 +937,9 @@ enum InputEvent {
 fn events() -> &'static Mutex<Vec<InputEvent>> {
     static EVENTS: OnceLock<Mutex<Vec<InputEvent>>> = OnceLock::new();
     EVENTS.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("victory-xuma menu input".into()).spawn(|| {
-            const WATCHED: [u16; 16] = [
-                VK_F1, VK_ESCAPE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_TAB, VK_BACK,
+        let _ = std::thread::Builder::new().name("xuma-menu-input".into()).spawn(|| {
+            const WATCHED: [u16; 17] = [
+                VK_F1, VK_INSERT, VK_ESCAPE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_TAB, VK_BACK,
                 VK_Q, VK_E, VK_R, VK_P, VK_T, VK_X, VK_LBUTTON,
             ];
             let mut was = [false; WATCHED.len()];
@@ -966,7 +973,7 @@ fn events() -> &'static Mutex<Vec<InputEvent>> {
                                     }
                                 }
                             }
-                        } else if vk == VK_F1 || menu_open {
+                        } else if vk == VK_F1 || vk == VK_INSERT || menu_open {
                             events().lock().unwrap_or_else(|e| e.into_inner()).push(InputEvent::Key(vk));
                         }
                     }
@@ -1337,6 +1344,7 @@ impl Menu {
             "VICTORY_ALLOCATOR_TRIM" => super::set_live_allocator_trim(value == "1"),
             "VICTORY_AMBIENT" => crate::ambient::set_live_ambient(value),
             "VICTORY_AMBIENT_SPECULAR" => crate::ambient::set_live_specular(value),
+            "VICTORY_XAMC" => crate::xamc::set_live_mode(value),
             "VICTORY_AMBIENT_AIR" => crate::ambient::set_live_air(value),
             "VICTORY_VRS" => crate::draw::set_live_vrs(value),
             "VICTORY_MAX_TEX_DIM" => crate::resource::set_live_max_tex_dim(value),
@@ -1588,8 +1596,9 @@ impl Menu {
                 InputEvent::Click { nx, ny } if Self::open() => self.handle_click(nx, ny),
                 InputEvent::Key(vk) => {
                     let open = Self::open();
-                    if vk == VK_F1 || (open && vk == VK_ESCAPE) {
-                        crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
+                    let toggle_key = vk == VK_F1 || vk == VK_INSERT;
+                    if toggle_key || (open && vk == VK_ESCAPE) {
+                        crate::SETTINGS_MENU_OPEN.store(!open && toggle_key, Ordering::Relaxed);
                         self.note.clear();
                         self.confirm_preload = false;
                         self.changed = true;
@@ -1782,8 +1791,14 @@ impl Menu {
 
         c.fill_rect(1, 4, PANEL_W - 2, 26, COL_CARD);
         c.fill_rect(1, 30, PANEL_W - 2, 1, COL_BORDER);
-        c.text(12, 13, "GTA6-XUMA", COL_TEXT);
-        c.text(72, 13, "// 29.03 LIVE", COL_CRIMSON);
+        let (cache_pct, saved_mb, l2_hits) = crate::xuma_engine_bridge::cache_hud_summary();
+        c.text(12, 13, "XUMA SETTINGS", COL_TEXT);
+        c.text(
+            98,
+            13,
+            &format!("// CACHE {:.0}% ({}MB) L2:{}", cache_pct, saved_mb, l2_hits),
+            COL_CRIMSON,
+        );
         let pending = self.restart_pending_count();
         if pending > 0 {
             let badge = format!("{pending} RESTART");
@@ -1798,7 +1813,7 @@ impl Menu {
             c.stroke_rect(PANEL_W - 110 - bw, 9, bw, 15, COL_GREEN);
             c.text(PANEL_W - 105 - bw, 13, badge, COL_GREEN);
         }
-        c.text_right(PANEL_W - 12, 13, "F1 / ESC CLOSE", COL_MUTED);
+        c.text_right(PANEL_W - 12, 13, "F1 / INS / ESC", COL_MUTED);
 
         let snap = crate::xuma_bridge::overlay_snapshot();
         let sys = crate::cores::system_telemetry();

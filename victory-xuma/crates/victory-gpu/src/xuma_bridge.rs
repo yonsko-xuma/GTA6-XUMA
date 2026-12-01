@@ -109,6 +109,10 @@ static VRAM_USAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 static VRAM_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 static SHARED_USAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 static PROC_COMMIT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn proc_commit_bytes() -> u64 {
+    PROC_COMMIT_BYTES.load(Ordering::Relaxed)
+}
 static VRAM_SOFT_BYTES: AtomicU64 = AtomicU64::new(0);
 static VRAM_HARD_BYTES: AtomicU64 = AtomicU64::new(0);
 static VRAM_PRESSURE: AtomicU32 = AtomicU32::new(0);

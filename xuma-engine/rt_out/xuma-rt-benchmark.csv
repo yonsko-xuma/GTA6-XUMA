@@ -1,0 +1,3 @@
+backend,gpu,width,height,spp,triangles,blas_bytes,tlas_bytes,blas_build_ms,tlas_build_ms,tlas_refit_ms,rt_dispatch_ms,denoise_ms,gpu_rt_fps,vram_used_mb,ram_used_mb,parity_raw_psnr_db,parity_raw_ssim,parity_den_psnr_db,parity_den_ssim,denoiser_gain_db
+D3D12,NVIDIA GeForce RTX 4060 Ti,1280,720,1,26,3712,2304,1.696,0.103,0.088,0.372,0.402,2685.28,49.5,266.2,67.01,1.00000,66.90,1.00000,0.35
+Vulkan,NVIDIA GeForce RTX 4060 Ti,1280,720,1,26,3712,2304,1.821,0.070,0.043,0.338,0.488,2957.70,2.7,391.1,67.01,1.00000,66.90,1.00000,0.35

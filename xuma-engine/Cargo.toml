@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/xuma-hal",
+    "crates/xuma-hw",
+    "crates/xuma-mem",
+    "crates/xuma-stream",
+    "crates/xuma-render",
+    "crates/xuma-rt",
+    "crates/xuma-telemetry",
+    "crates/xuma-core",
+    "crates/xuma-backend-d3d12",
+    "crates/xuma-backend-vulkan",
+    "apps/xuma-cli",
+    "apps/xuma-visual-test",
+    "apps/xuma-rt-sandbox",
+    "apps/xuma-first-frame",
+    "apps/xuma-parity-demo",
+    "apps/xuma-compat-lab",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Internal XUMA Engine crates (100% independent)
+xuma-hal = { path = "crates/xuma-hal" }
+xuma-hw = { path = "crates/xuma-hw" }
+xuma-mem = { path = "crates/xuma-mem" }
+xuma-stream = { path = "crates/xuma-stream" }
+xuma-render = { path = "crates/xuma-render" }
+xuma-rt = { path = "crates/xuma-rt" }
+xuma-telemetry = { path = "crates/xuma-telemetry" }
+xuma-core = { path = "crates/xuma-core" }
+xuma-backend-d3d12 = { path = "crates/xuma-backend-d3d12" }
+xuma-backend-vulkan = { path = "crates/xuma-backend-vulkan" }
+
+# Cached external crates (offline-safe)
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+clap = { version = "4.6.9", features = ["derive"] }
+blake3 = "1.8.7"
+windows = "0.62.2"
+windows-sys = "0.61.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[profile.release]
+debug = "line-tables-only"

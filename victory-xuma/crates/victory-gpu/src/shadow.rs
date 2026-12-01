@@ -836,7 +836,17 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
+    let xamc_mode = crate::xamc::mode();
+    if xamc_mode != crate::xamc::XamcMode::Compatibility {
+        // XAMC unified budget governor: prevents ReBAR windows from invading VRAM
+        // past the dynamic soft_limit while textures are evicting.
+        let route = crate::xamc::with_controller(|c| {
+            c.route_transfer(crate::xamc::ResourceKind::Window, size, false)
+        });
+        if route != crate::xamc::TransferRoute::GpuUploadHeap {
+            return None;
+        }
+    } else if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * 92
     {
         return None;
@@ -848,6 +858,11 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        crate::xamc::with_controller(|c| c.record_alloc_failure());
+    } else {
+        crate::xamc::with_controller(|c| {
+            c.record_transfer_metrics(crate::xamc::TransferRoute::GpuUploadHeap, size, size, 0);
+        });
     }
     made
 }

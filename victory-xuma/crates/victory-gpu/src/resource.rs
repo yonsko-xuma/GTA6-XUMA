@@ -1502,13 +1502,7 @@ fn resolve_max_tex_dim(raw: Option<&str>) -> u64 {
         .and_then(|h| h.video_memory())
         .map(|[budget, ..]| budget >> 20);
     let cap = match budget_mib {
-        Some(b) if b <= 7_600 => {
-            if crate::alias_rt::on() {
-                2048
-            } else {
-                1024
-            }
-        }
+        Some(b) if b <= 7_600 => 2048,
         _ => 0,
     };
     if cap > 0 {
@@ -1572,13 +1566,21 @@ fn smart_mip_cap(desc: &ResourceDesc) -> u32 {
     {
         return 0;
     }
+    // Keep all color/albedo/BC7/sRGB textures at full `max_dim` (2048px), while capping
+    // BC4/BC5 auxiliary maps (normal/roughness/AO: DXGI 79..=84) to `max_dim / 2` (1024px)
+    // to free GDDR6 VRAM headroom for DLSS Frame Generation without visible softness.
+    let eff_dim = if matches!(desc.format, 79..=84) && max_dim >= 2048 {
+        max_dim / 2
+    } else {
+        max_dim
+    };
     let side = desc.width.max(u64::from(desc.height));
-    if side <= max_dim {
+    if side <= eff_dim {
         return 0;
     }
     let max_drop = u32::from(desc.mip_levels).saturating_sub(2);
     let mut drop = 0u32;
-    while drop < max_drop && (side >> drop) > max_dim {
+    while drop < max_drop && (side >> drop) > eff_dim {
         drop += 1;
     }
     drop

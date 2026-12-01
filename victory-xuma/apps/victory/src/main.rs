@@ -593,6 +593,17 @@ enum Console {
 
 fn main() -> Result<()> {
     #[cfg(windows)]
+    if std::env::var_os("XUMA_HIDE_CONSOLE").is_some_and(|v| v == "1") {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn FreeConsole() -> i32;
+        }
+        // SAFETY: detaches any inherited console window so no CMD stays visible in background.
+        unsafe {
+            FreeConsole();
+        }
+    }
+    #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
     check_d3d12_beside();

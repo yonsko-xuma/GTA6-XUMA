@@ -26,7 +26,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.11.0";
+        public const string Version = "2.12.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -1033,6 +1033,8 @@ namespace Gta6XumaLauncher
         public string PromptsLayout = "";
         public string GameLocale = "";
         public string LauncherLang = "";
+        public string XumaBackend = "auto";
+        public string XumaAmcMode = "auto";
         public string UpdateRepo = AppMeta.DefaultUpdateRepo;
         public bool SetupCompleted = false;
         public bool WarmupCompleted = false;
@@ -1107,6 +1109,8 @@ namespace Gta6XumaLauncher
                         else if (k == "PROMPTS") cfg.PromptsLayout = NormalizeChoice(v);
                         else if (k == "GAME_LOCALE") cfg.GameLocale = LocaleHelper.NormalizeLocale(v);
                         else if (k == "LAUNCHER_LANG") cfg.LauncherLang = LocaleHelper.NormalizeLocale(v);
+                        else if (k == "XUMA_BACKEND" && v.Length > 0) cfg.XumaBackend = v.Trim().ToLowerInvariant();
+                        else if (k == "XUMA_AMC" && v.Length > 0) cfg.XumaAmcMode = v.Trim().ToLowerInvariant();
                         else if (k == "UPDATE_REPO") cfg.UpdateRepo = v;
                         else if (k == "SETUP_DONE") cfg.SetupCompleted = (v == "1");
                         else if (k == "WARMUP_DONE") cfg.WarmupCompleted = (v == "1");
@@ -1171,6 +1175,8 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("PROMPTS=" + NormalizeChoice(PromptsLayout));
                 sb.AppendLine("GAME_LOCALE=" + LocaleHelper.NormalizeLocale(GameLocale));
                 sb.AppendLine("LAUNCHER_LANG=" + LocaleHelper.NormalizeLocale(LauncherLang));
+                sb.AppendLine("XUMA_BACKEND=" + (string.IsNullOrWhiteSpace(XumaBackend) ? "auto" : XumaBackend.Trim().ToLowerInvariant()));
+                sb.AppendLine("XUMA_AMC=" + (string.IsNullOrWhiteSpace(XumaAmcMode) ? "auto" : XumaAmcMode.Trim().ToLowerInvariant()));
                 sb.AppendLine("UPDATE_REPO=" + (UpdateRepo ?? "").Trim());
                 sb.AppendLine("SETUP_DONE=" + (SetupCompleted ? "1" : "0"));
                 sb.AppendLine("WARMUP_DONE=" + (WarmupCompleted ? "1" : "0"));
@@ -1217,7 +1223,7 @@ namespace Gta6XumaLauncher
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
                 SeriesXRes = "1080to1440",
-                DlssMode = "quality",
+                DlssMode = "balanced",
                 FrameGen = "2",
                 TexPassMs = "auto",
                 TexStageMs = "16",
@@ -1227,7 +1233,7 @@ namespace Gta6XumaLauncher
                 RoomPct = "78",
                 Specular = "",
                 VrsMode = "",
-                ShadowMax = "2048",
+                ShadowMax = "",
                 SmallCull = "",
                 LodScale = "",
                 QuietWaits = "",
@@ -1267,17 +1273,17 @@ namespace Gta6XumaLauncher
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
                 SeriesXRes = "1080to1440",
-                DlssMode = "quality",
+                DlssMode = "balanced",
                 FrameGen = "2",
                 TexPassMs = "auto",
                 TexStageMs = "16",
-                TexCatchup = "0",
-                EvictPct = "74",
-                EvictLowPct = "66",
-                RoomPct = "80",
+                TexCatchup = "1",
+                EvictPct = "72",
+                EvictLowPct = "62",
+                RoomPct = "78",
                 Specular = "",
                 VrsMode = "",
-                ShadowMax = "2048",
+                ShadowMax = "",
                 SmallCull = "",
                 LodScale = "",
                 QuietWaits = "",
@@ -1458,6 +1464,12 @@ namespace Gta6XumaLauncher
         private ComboBox _setControlsBox;
         private ComboBox _setPromptsBox;
         private ComboBox _setGameLangBox;
+        private ComboBox _setBackendBox;
+        private ComboBox _setXamcBox;
+        private static readonly string[] XumaBackendValues = { "auto", "d3d12", "vulkan", "custom" };
+        private static readonly string[] XumaBackendLabels = { "AUTO (Benchmark + Hardware)", "D3D12 (DirectX 12)", "VULKAN (Vulkan 1.3)", "CUSTOM" };
+        private static readonly string[] XumaAmcValues = { "auto", "balanced", "performance", "compatibility" };
+        private static readonly string[] XumaAmcLabels = { "AUTO (Recomendado)", "BALANCED (8 GB VRAM)", "PERFORMANCE (12+ GB VRAM)", "COMPATIBILITY (v2.11.0 Padrão)" };
         private ComboBox _setUiLangBox;
         private TextBlock _setDetectedHint;
         private CheckBox _setDebugChk;
@@ -1510,10 +1522,10 @@ namespace Gta6XumaLauncher
         {
             string[] candidates = new[]
             {
+                System.IO.Path.Combine(dir, "xuma-runtime.exe"),
                 System.IO.Path.Combine(dir, "victory-xuma.exe"),
                 System.IO.Path.Combine(dir, "victory.exe"),
-                System.IO.Path.Combine(dir, "..", "victory-xuma", "target", "release", "victory-xuma.exe"),
-                System.IO.Path.Combine(dir, "..", "victory-xuma.exe"),
+                System.IO.Path.Combine(dir, "..", "victory-xuma", "target", "release", "victory.exe"),
             };
             foreach (var c in candidates)
             {
@@ -1524,7 +1536,7 @@ namespace Gta6XumaLauncher
                 }
                 catch { }
             }
-            return System.IO.Path.Combine(dir, "victory-xuma.exe");
+            return System.IO.Path.Combine(dir, "xuma-runtime.exe");
         }
 
         private void BuildUi()
@@ -2968,6 +2980,52 @@ namespace Gta6XumaLauncher
             };
             stack.Children.Add(_setUpdateStatus);
 
+            bool isDevMode = Environment.GetCommandLineArgs().Any(a => string.Equals(a, "--dev", StringComparison.OrdinalIgnoreCase));
+
+            var xumaGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            xumaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            if (isDevMode)
+            {
+                xumaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+                xumaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            }
+
+            _setBackendBox = new ComboBox { Height = 34, FontSize = 12 };
+            foreach (var lbl in XumaBackendLabels) _setBackendBox.Items.Add(lbl);
+            if (isDevMode)
+            {
+                var backendCol = new StackPanel();
+                backendCol.Children.Add(new TextBlock
+                {
+                    Text = "XUMA ENGINE BACKEND (DEV)",
+                    FontFamily = new FontFamily("Segoe UI"),
+                    FontSize = 11,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = BrushHex("#94A3B8"),
+                    Margin = new Thickness(0, 0, 0, 4)
+                });
+                backendCol.Children.Add(_setBackendBox);
+                Grid.SetColumn(backendCol, 0);
+                xumaGrid.Children.Add(backendCol);
+            }
+
+            var amcCol = new StackPanel();
+            amcCol.Children.Add(new TextBlock
+            {
+                Text = "XUMA ADAPTIVE MEMORY (XAMC)",
+                FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 11,
+                FontWeight = FontWeights.Bold,
+                Foreground = BrushHex("#94A3B8"),
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+            _setXamcBox = new ComboBox { Height = 34, FontSize = 12 };
+            foreach (var lbl in XumaAmcLabels) _setXamcBox.Items.Add(lbl);
+            amcCol.Children.Add(_setXamcBox);
+            Grid.SetColumn(amcCol, isDevMode ? 2 : 0);
+            xumaGrid.Children.Add(amcCol);
+            stack.Children.Add(xumaGrid);
+
             _setDebugChk = new CheckBox
             {
                 Content = "Mostrar janela de console/logs do engine ao iniciar (debug)",
@@ -3048,6 +3106,201 @@ namespace Gta6XumaLauncher
                 ApplyRecommendedForThisPc(true);
             };
             utilRow.Children.Add(resetPresetBtn);
+
+            var benchBtn = new Button
+            {
+                Height = 32,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(8, 0, 0, 6),
+                Cursor = Cursors.Hand,
+                Content = new TextBlock { Text = "⚡ BENCHMARK D3D12 vs VULKAN", Foreground = BrushHex("#86EFAC"), FontSize = 11, FontWeight = FontWeights.SemiBold }
+            };
+            benchBtn.Template = MakeRoundedButtonTemplate(6, "#123322", "#1A4D33", "#0D2619");
+            benchBtn.Click += async (s, e) =>
+            {
+                string cli = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(_victoryExe) ?? "", "xuma-cli.exe");
+                if (!File.Exists(cli))
+                {
+                    MessageBox.Show("xuma-cli.exe não encontrado na pasta do GTA6-XUMA.", "XUMA Benchmark", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                benchBtn.IsEnabled = false;
+                try
+                {
+                    string cachePath = System.IO.Path.Combine(LauncherConfig.VictoryHome, "xuma-bench-cache.toml");
+                    string output = await Task.Run(() =>
+                    {
+                        var p = new ProcessStartInfo
+                        {
+                            FileName = cli,
+                            Arguments = "bench --iterations 32 --payload-mb 8 --cache-path \"" + cachePath + "\"",
+                            UseShellExecute = false,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true,
+                            CreateNoWindow = true
+                        };
+                        using (var proc = Process.Start(p))
+                        {
+                            string o = proc.StandardOutput.ReadToEnd();
+                            string err = proc.StandardError.ReadToEnd();
+                            proc.WaitForExit();
+                            return string.IsNullOrWhiteSpace(o) ? err : o;
+                        }
+                    });
+                    MessageBox.Show(output, "XUMA Engine — Benchmark Real D3D12 vs Vulkan", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("Erro ao executar benchmark: " + ex.Message, "XUMA Benchmark", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+                finally
+                {
+                    benchBtn.IsEnabled = true;
+                }
+            };
+            if (isDevMode) utilRow.Children.Add(benchBtn);
+
+            var xuma3dBtn = new Button
+            {
+                Height = 32,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(8, 0, 0, 6),
+                Cursor = Cursors.Hand,
+                Content = new TextBlock { Text = "▶ XUMA 3D DEMO (PBR)", Foreground = BrushHex("#93C5FD"), FontSize = 11, FontWeight = FontWeights.SemiBold }
+            };
+            xuma3dBtn.Template = MakeRoundedButtonTemplate(6, "#13294B", "#1E3F73", "#0D1D36");
+            xuma3dBtn.Click += (s, e) =>
+            {
+                string demo = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(_victoryExe) ?? "", "xuma-parity-demo.exe");
+                if (!File.Exists(demo))
+                {
+                    MessageBox.Show("xuma-parity-demo.exe não encontrado na pasta do GTA6-XUMA.", "XUMA 3D Demo", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                string sel = (_setBackendBox != null && _setBackendBox.SelectedItem != null ? _setBackendBox.SelectedItem.ToString() : "AUTO").ToLowerInvariant();
+                string backendArg = sel.Contains("vulkan") ? "vulkan" : "d3d12";
+                try
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = demo,
+                        Arguments = "--backend " + backendArg + " --width 1280 --height 720",
+                        WorkingDirectory = System.IO.Path.GetDirectoryName(demo) ?? "",
+                        UseShellExecute = true
+                    });
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("Erro ao abrir XUMA 3D Demo: " + ex.Message, "XUMA 3D Demo", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+            };
+            if (isDevMode) utilRow.Children.Add(xuma3dBtn);
+
+            var xumaRtBtn = new Button
+            {
+                Height = 32,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(8, 0, 0, 6),
+                Cursor = Cursors.Hand,
+                Content = new TextBlock { Text = "✦ XUMA RAY TRACING", Foreground = BrushHex("#FDE68A"), FontSize = 11, FontWeight = FontWeights.SemiBold }
+            };
+            xumaRtBtn.Template = MakeRoundedButtonTemplate(6, "#3B2A10", "#573E18", "#261B0A");
+            xumaRtBtn.Click += async (s, e) =>
+            {
+                string rtExe = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(_victoryExe) ?? "", "xuma-rt-sandbox.exe");
+                if (!File.Exists(rtExe))
+                {
+                    MessageBox.Show("xuma-rt-sandbox.exe não encontrado na pasta do GTA6-XUMA.", "XUMA Ray Tracing", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                xumaRtBtn.IsEnabled = false;
+                try
+                {
+                    string outDir = System.IO.Path.Combine(LauncherConfig.VictoryHome, "xuma-rt-out");
+                    string output = await Task.Run(() =>
+                    {
+                        var p = new ProcessStartInfo
+                        {
+                            FileName = rtExe,
+                            Arguments = "--width 1280 --height 720 --spp 1 --out-dir \"" + outDir + "\"",
+                            UseShellExecute = false,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true,
+                            CreateNoWindow = true
+                        };
+                        using (var proc = Process.Start(p))
+                        {
+                            string o = proc.StandardOutput.ReadToEnd();
+                            string err = proc.StandardError.ReadToEnd();
+                            proc.WaitForExit();
+                            return string.IsNullOrWhiteSpace(o) ? err : o;
+                        }
+                    });
+                    MessageBox.Show(output, "XUMA Engine — Hardware Ray Tracing (DXR 1.1 vs Vulkan)", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("Erro ao executar XUMA RT: " + ex.Message, "XUMA Ray Tracing", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+                finally
+                {
+                    xumaRtBtn.IsEnabled = true;
+                }
+            };
+            if (isDevMode) utilRow.Children.Add(xumaRtBtn);
+
+            var xumaLabBtn = new Button
+            {
+                Height = 32,
+                Padding = new Thickness(12, 0, 12, 0),
+                Margin = new Thickness(8, 0, 0, 6),
+                Cursor = Cursors.Hand,
+                Content = new TextBlock { Text = "🧪 XUMA COMPAT LAB", Foreground = BrushHex("#D8B4FE"), FontSize = 11, FontWeight = FontWeights.SemiBold }
+            };
+            xumaLabBtn.Template = MakeRoundedButtonTemplate(6, "#2E1645", "#432163", "#1E0E2E");
+            xumaLabBtn.Click += async (s, e) =>
+            {
+                string labExe = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(_victoryExe) ?? "", "xuma-compat-lab.exe");
+                if (!File.Exists(labExe))
+                {
+                    MessageBox.Show("xuma-compat-lab.exe não encontrado na pasta do GTA6-XUMA.", "XUMA Compat Lab", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                xumaLabBtn.IsEnabled = false;
+                try
+                {
+                    string outDir = System.IO.Path.Combine(LauncherConfig.VictoryHome, "xuma-compat-out");
+                    string output = await Task.Run(() =>
+                    {
+                        var p = new ProcessStartInfo
+                        {
+                            FileName = labExe,
+                            Arguments = "--profile xbox-series-x --out-dir \"" + outDir + "\"",
+                            UseShellExecute = false,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true,
+                            CreateNoWindow = true
+                        };
+                        using (var proc = Process.Start(p))
+                        {
+                            string o = proc.StandardOutput.ReadToEnd();
+                            string err = proc.StandardError.ReadToEnd();
+                            proc.WaitForExit();
+                            return string.IsNullOrWhiteSpace(o) ? err : o;
+                        }
+                    });
+                    MessageBox.Show(output, "XUMA Xbox Compatibility Lab (2→10 GB + RT)", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("Erro ao executar XUMA Compat Lab: " + ex.Message, "XUMA Compat Lab", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+                finally
+                {
+                    xumaLabBtn.IsEnabled = true;
+                }
+            };
+            if (isDevMode) utilRow.Children.Add(xumaLabBtn);
             stack.Children.Add(utilRow);
 
             var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
@@ -3085,6 +3338,10 @@ namespace Gta6XumaLauncher
                 string prevUiLang = _cfg.LauncherLang ?? "";
                 if (_setUiLangBox.SelectedIndex >= 0)
                     _cfg.LauncherLang = _uiLangChoices[_setUiLangBox.SelectedIndex].Value;
+                if (_setBackendBox != null && _setBackendBox.SelectedIndex >= 0 && _setBackendBox.SelectedIndex < XumaBackendValues.Length)
+                    _cfg.XumaBackend = XumaBackendValues[_setBackendBox.SelectedIndex];
+                if (_setXamcBox != null && _setXamcBox.SelectedIndex >= 0 && _setXamcBox.SelectedIndex < XumaAmcValues.Length)
+                    _cfg.XumaAmcMode = XumaAmcValues[_setXamcBox.SelectedIndex];
                 _cfg.Save();
                 UpdateVictorySettingKeys();
                 _syncingUi = true;
@@ -4209,6 +4466,16 @@ namespace Gta6XumaLauncher
             _setPromptsBox.SelectedIndex = ControllerDetector.IndexOf(ControllerDetector.PromptsChoices, _cfg.PromptsLayout);
             _setGameLangBox.SelectedIndex = LocaleHelper.IndexOf(_gameLocaleChoices, _cfg.GameLocale);
             _setUiLangBox.SelectedIndex = LocaleHelper.IndexOf(_uiLangChoices, _cfg.LauncherLang);
+            if (_setBackendBox != null)
+            {
+                int bi = Array.IndexOf(XumaBackendValues, (_cfg.XumaBackend ?? "auto").ToLowerInvariant());
+                _setBackendBox.SelectedIndex = bi >= 0 ? bi : 0;
+            }
+            if (_setXamcBox != null)
+            {
+                int xi = Array.IndexOf(XumaAmcValues, (_cfg.XumaAmcMode ?? "auto").ToLowerInvariant());
+                _setXamcBox.SelectedIndex = xi >= 0 ? xi : 0;
+            }
             _setDetectedHint.Text = LocaleHelper.T("Detectado agora: ", "Detected now: ", "Detectado ahora: ") + _detectedController.DisplayName;
             _setDetectedHint.Foreground = BrushHex(_detectedController.AccentHex);
             _setDebugChk.IsChecked = _cfg.ShowDebugConsole;
@@ -4456,11 +4723,13 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_MENU_FPS=1000");
                 sb.AppendLine("VICTORY_LEVELS_ON_DEMAND=0");
                 sb.AppendLine("VICTORY_ALIAS_TARGETS=");
+                sb.AppendLine("VICTORY_GPU_DETILE=1");
                 sb.AppendLine("VICTORY_WAVE_FOLDED=");
                 sb.AppendLine("VICTORY_BVH_MISS=1");
                 sb.AppendLine("VICTORY_NAN_SCRUB=1");
                 sb.AppendLine("VICTORY_TEXSPK_PASS_MS=" + p.TexPassMs);
                 sb.AppendLine("VICTORY_CPU_PROFILE=auto");
+                sb.AppendLine("VICTORY_XAMC=" + (string.IsNullOrWhiteSpace(_cfg.XumaAmcMode) ? "auto" : _cfg.XumaAmcMode));
                 sb.AppendLine("VICTORY_TEXTURE_STAGE_MS=" + p.TexStageMs);
                 sb.AppendLine("VICTORY_TEXTURE_CATCHUP=" + p.TexCatchup);
                 sb.AppendLine("VICTORY_SLOT_EVICT_PERCENT=" + p.EvictPct);
@@ -4468,13 +4737,13 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_SAMPLED_EVICT=auto");
                 sb.AppendLine("VICTORY_RESIDENCY_HIGH=");
                 sb.AppendLine("VICTORY_ALLOCATOR_TRIM=1");
-                sb.AppendLine("VICTORY_CARD_BUFFERS_MB=" + (p.Id == "series-s-720-12g-16g" ? "3584" : ""));
+                sb.AppendLine("VICTORY_CARD_BUFFERS_MB=" + (p.Id == "series-s-720-12g-16g" ? "3584" : ((p.Id == "series-s-720-quality" || p.Id == "series-s-720-16gb") ? "1536" : "")));
                 sb.AppendLine("VICTORY_TEXTURE_ROOM_PERCENT=" + p.RoomPct);
                 sb.AppendLine("VICTORY_TEXTURE_NO_WAIT=1");
                 sb.AppendLine("VICTORY_STREAMLINE_PRESENT=1");
                 sb.AppendLine("VICTORY_AMBIENT=0.8");
-                sb.AppendLine("VICTORY_AMBIENT_SPECULAR=" + p.Specular);
-                sb.AppendLine("VICTORY_AMBIENT_AIR=1");
+                sb.AppendLine("VICTORY_AMBIENT_SPECULAR=");
+                sb.AppendLine("VICTORY_AMBIENT_AIR=1.2");
                 sb.AppendLine("VICTORY_VRS=" + (p.VrsMode ?? ""));
                 sb.AppendLine("VICTORY_MOTION_BLUR=");
                 sb.AppendLine("VICTORY_SHADOW_MAX=" + (p.ShadowMax ?? ""));
@@ -4493,10 +4762,19 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_WINDOW_KB=1024");
                 sb.AppendLine("VICTORY_WINDOW_TAILS=1");
                 sb.AppendLine("VICTORY_INPLACE=");
-                sb.AppendLine("VICTORY_CARD_BUFFERS_MIN_KB=512");
+                sb.AppendLine("VICTORY_CARD_BUFFERS_MIN_KB=64");
+                sb.AppendLine("VICTORY_PASSES_HOT=1");
+                sb.AppendLine("VICTORY_STORE_BESIDE=1");
+                sb.AppendLine("VICTORY_GUARD_HOT=50");
+                sb.AppendLine("VICTORY_FAULT_UNLOCKED=1");
+                sb.AppendLine("VICTORY_HELPER_PRIORITY=1");
+                sb.AppendLine("VICTORY_WC_NO_BACK=1");
+                sb.AppendLine("VICTORY_WC_NO_BACK_MIN_KB=1024");
+                sb.AppendLine("VICTORY_PLANE_SAME=1");
                 sb.AppendLine("VICTORY_COMMIT_FLOOR_MB=2048");
                 sb.AppendLine("VICTORY_PIPELINE_WAIT_MS=120");
-                sb.AppendLine("VICTORY_WC_BAR=");
+                sb.AppendLine("VICTORY_WC_BAR=1");
+                sb.AppendLine("VICTORY_SOFT_VIEWS=copies");
                 sb.AppendLine("VICTORY_PORT_CONSTANTS=");
                 sb.AppendLine("VICTORY_CONTROLS=" + LauncherConfig.NormalizeChoice(_cfg.ControlsMode));
                 sb.AppendLine("VICTORY_PROMPTS=" + LauncherConfig.NormalizeChoice(_cfg.PromptsLayout));
@@ -4628,6 +4906,56 @@ namespace Gta6XumaLauncher
                     else
                         lines.Add("VICTORY_SLOT_EVICT_LOW_PERCENT=" + fixedLow);
                 }
+                // XUMA managed keys: enforced on every Play for standard presets, because a Play
+                // only merges keys into the existing file (WriteVictorySettings runs on preset change).
+                if (!string.Equals(_cfg.PresetId, "custom", StringComparison.OrdinalIgnoreCase))
+                {
+                    var enforced = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        { "VICTORY_ALIAS_TARGETS", "" },      // aliasing corrupted glass/transparency targets
+                        { "VICTORY_AMBIENT_SPECULAR", "" },   // synthetic specular produced green noise on glass
+                        { "VICTORY_GPU_DETILE", "1" },
+                        { "VICTORY_PLANE_SAME", "1" },
+                        { "VICTORY_STORE_BESIDE", "1" },
+                        { "VICTORY_GUARD_HOT", "50" },
+                        { "VICTORY_FAULT_UNLOCKED", "1" },
+                        { "VICTORY_HELPER_PRIORITY", "1" },
+                        { "VICTORY_WC_NO_BACK", "1" },
+                        { "VICTORY_WC_NO_BACK_MIN_KB", "1024" },
+                        { "VICTORY_WC_BAR", "1" },
+                        { "VICTORY_SOFT_VIEWS", "copies" },
+                        { "VICTORY_CARD_BUFFERS_MB", "1536" },
+                        { "VICTORY_CARD_BUFFERS_MIN_KB", "64" },
+                        { "VICTORY_MENU_DLSS", "balanced" },
+                        { "VICTORY_SLOT_EVICT_PERCENT", "72" },
+                        { "VICTORY_SLOT_EVICT_LOW_PERCENT", "62" },
+                        { "VICTORY_TEXTURE_ROOM_PERCENT", "78" },
+                        { "VICTORY_PASSES_HOT", "1" },
+                        { "VICTORY_MAX_TEX_DIM", "2048" },
+                        { "VICTORY_FORCE_AF16", "1" },
+                        { "VICTORY_QUIET_WAITS", "" },
+                    };
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < lines.Count; i++)
+                    {
+                        string t = lines[i].Trim();
+                        int eq = t.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string key = t.Substring(0, eq);
+                        string val;
+                        if (enforced.TryGetValue(key, out val))
+                        {
+                            lines[i] = key + "=" + val;
+                            seen.Add(key);
+                        }
+                        else if (string.Equals(key, "VICTORY_MEMORY_MAP", StringComparison.OrdinalIgnoreCase))
+                        {
+                            lines[i] = "VICTORY_MEMORY_MAP=";
+                        }
+                    }
+                    foreach (var kv in enforced)
+                        if (!seen.Contains(kv.Key)) lines.Add(kv.Key + "=" + kv.Value);
+                }
                 if (!setCtrl) lines.Add("VICTORY_CONTROLS=" + ctrlVal);
                 if (!setPrompts) lines.Add("VICTORY_PROMPTS=" + promptsVal);
                 if (!setLocale) lines.Add("VICTORY_LOCALE=" + localeVal);
@@ -4654,7 +4982,7 @@ namespace Gta6XumaLauncher
             }
             if (!File.Exists(_victoryExe))
             {
-                MessageBox.Show("Arquivo victory-xuma.exe não encontrado na pasta do launcher.", "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show("Arquivo xuma-runtime.exe não encontrado na pasta do launcher.", "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
             bool installFsrOnly = IsDlssInstalled() && _hwReport != null && _hwReport.NeedsFsr3 && !IsFsrInstalled();
@@ -4716,7 +5044,7 @@ namespace Gta6XumaLauncher
             }
             if (!File.Exists(_victoryExe))
             {
-                MessageBox.Show("Engine victory-xuma.exe não encontrado ao lado do launcher.", "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show("Engine xuma-runtime.exe não encontrado ao lado do launcher.", "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
 
@@ -4860,7 +5188,7 @@ namespace Gta6XumaLauncher
             }
             if (!File.Exists(_victoryExe))
             {
-                MessageBox.Show("Engine victory-xuma.exe não encontrado em:\n" + _victoryExe, "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show("Engine xuma-runtime.exe não encontrado em:\n" + _victoryExe, "GTA6-XUMA", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
 
@@ -4897,12 +5225,14 @@ namespace Gta6XumaLauncher
             args.Append("--set VICTORY_CONTROLS=").Append(ctrlVal).Append(' ');
             args.Append("--set VICTORY_PROMPTS=").Append(promptsVal).Append(' ');
             args.Append("--set VICTORY_LOCALE=").Append(localeVal).Append(' ');
+            args.Append("--set VICTORY_XAMC=").Append(string.IsNullOrWhiteSpace(_cfg.XumaAmcMode) ? "auto" : _cfg.XumaAmcMode).Append(' ');
+            args.Append("--set XUMA_BACKEND=").Append(string.IsNullOrWhiteSpace(_cfg.XumaBackend) ? "auto" : _cfg.XumaBackend).Append(' ');
             args.Append("--set \"VICTORY_GAMERTAG=").Append(tag).Append('"');
 
             _isRunningGame = true;
             SetButtonsEnabled(false);
             _playBtnText.Text = "●  EM EXECUÇÃO";
-            ShowProgress("Iniciando GTA6-XUMA (" + tag + ")...", "Carregando engine 29.03 + XUMA Stage 8 + Direct3D 12 (pressione F1 no jogo para ajustes LIVE)...", true, false);
+            ShowProgress("Iniciando GTA6-XUMA (" + tag + ")...", "Carregando XUMA Engine (Memória Adaptativa + " + (_cfg.XumaBackend ?? "auto").ToUpperInvariant() + " — pressione F1 para ajustes LIVE)...", true, false);
 
             try
             {
@@ -4911,11 +5241,13 @@ namespace Gta6XumaLauncher
                     FileName = _victoryExe,
                     Arguments = args.ToString(),
                     WorkingDirectory = System.IO.Path.GetDirectoryName(_victoryExe),
-                    UseShellExecute = _cfg.ShowDebugConsole,
-                    CreateNoWindow = !_cfg.ShowDebugConsole
+                    UseShellExecute = false,
+                    CreateNoWindow = !_cfg.ShowDebugConsole,
+                    WindowStyle = _cfg.ShowDebugConsole ? ProcessWindowStyle.Normal : ProcessWindowStyle.Hidden
                 };
                 if (!_cfg.ShowDebugConsole)
                 {
+                    psi.EnvironmentVariables["XUMA_HIDE_CONSOLE"] = "1";
                     psi.RedirectStandardInput = true;
                 }
 

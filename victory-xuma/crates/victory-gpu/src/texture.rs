@@ -2540,6 +2540,8 @@ impl Staging {
         DETILED[1].fetch_add(size as u64, Relaxed);
         DETILED[2].fetch_add(1, Relaxed);
         let _timed = DetileTimed(started);
+        let cache_on = crate::xuma_engine_bridge::detile_cache_enabled() && size > 0;
+        let mut xuma_base_hash: Option<[u8; 32]> = None;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -2558,12 +2560,41 @@ impl Staging {
                 linear.fill(0);
                 continue;
             }
+            let xuma_miss_key = if cache_on
+                && linear.len() >= crate::xuma_engine_bridge::MIN_CACHE_BYTES
+                && linear.len() <= crate::xuma_engine_bridge::MAX_CACHE_BYTES
+            {
+                let base = xuma_base_hash.get_or_insert_with(|| {
+                    crate::xuma_engine_bridge::hash_tiled_payload(&self.layout, &tiled[..size])
+                });
+                match crate::xuma_engine_bridge::try_fetch_detiled_fast(
+                    base,
+                    mip,
+                    slice,
+                    f.Width,
+                    f.Height,
+                    f.Depth,
+                    f.Format.0 as u32,
+                    pitch,
+                    rows,
+                    linear,
+                ) {
+                    crate::xuma_engine_bridge::CacheLookup::Hit => continue,
+                    crate::xuma_engine_bridge::CacheLookup::Miss(key) => Some(key),
+                    crate::xuma_engine_bridge::CacheLookup::Skip => None,
+                }
+            } else {
+                None
+            };
             if let Err(e) =
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
+            }
+            if let Some(key) = xuma_miss_key {
+                crate::xuma_engine_bridge::store_detiled(key, linear);
             }
         }
     }

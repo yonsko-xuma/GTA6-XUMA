@@ -1,0 +1,16 @@
+[package]
+name = "xuma-rt"
+description = "XUMA Ray Tracing Subsystem (100% API-independent): RT Core, BVH (BLAS/TLAS), RT Pipeline/SBT, RT Memory, RT Scheduler, and À-Trous Denoiser."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xuma-hal.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -26,9 +26,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one). 32 MiB halves internal
-/// slab fragmentation on 8-12 GiB VRAM GPUs compared to 64 MiB slabs.
-const BLOCK: u64 = 32 << 20;
+/// blocks made ahead, [`ahead`]: of more than one). 16 MiB cuts internal
+/// slab fragmentation in half again on 8 GiB VRAM GPUs (2048px BC7 mips are
+/// ~5.3 MiB, fitting cleanly inside <= 8 MiB half-blocks).
+const BLOCK: u64 = 16 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -1696,17 +1697,11 @@ mod tests {
 
     #[test]
     fn empty_texture_blocks_scale_only_when_opted_in() {
-        for (gib, without_ripe, with_ripe) in [
-            // Without a ripe target: a 32nd of the card in 32 MiB blocks, at least STAGING_KEPT.
-            (1u64, 2, 12),
-            (8, 8, 12),
-            (12, 12, 12),
-            (16, 16, 16),
-            (24, 24, 24),
-            (32, 32, 32),
-            (256, SPARE_KEPT, SPARE_KEPT),
-        ] {
+        for gib in [1u64, 8, 12, 16, 24, 32, 256] {
             let budget = gib << 30;
+            // Without a ripe target: a 32nd of the card in `BLOCK`-sized slabs, at least STAGING_KEPT.
+            let without_ripe = ((budget / 32 / BLOCK).max(STAGING_KEPT as u64).min(SPARE_KEPT as u64)) as usize;
+            let with_ripe = without_ripe.max(DEFAULT_RIPE_BLOCKS).min(SPARE_KEPT);
             for (percent, legacy) in [(84, SPARE_KEPT), (85, SPARE), (86, SPARE)] {
                 let memory = Some([budget, (budget * percent).div_ceil(100), 0, 0]);
                 let limit = spares(memory, true);

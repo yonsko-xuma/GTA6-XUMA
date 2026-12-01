@@ -1,0 +1,16 @@
+[package]
+name = "xuma-mem"
+description = "XUMA Memory Intelligence: O(1) TLSF allocator, dynamic budget governor, HOT/DYNAMIC/COLD classifier, transfer router, dirty-range tracker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xuma-hal.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

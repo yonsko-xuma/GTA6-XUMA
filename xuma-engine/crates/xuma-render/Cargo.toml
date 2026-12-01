@@ -1,0 +1,16 @@
+[package]
+name = "xuma-render"
+description = "XUMA Render & Visual Integrity Layer: pixel formats, sRGB/linear color space, normal-map math, mipmap pitch planning, subresource barrier validation, and PSNR/SSIM image verification."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xuma-hal.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

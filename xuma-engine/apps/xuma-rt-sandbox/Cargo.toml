@@ -1,0 +1,29 @@
+[package]
+name = "xuma-rt-sandbox"
+description = "XUMA RT Progressive 9-Step Controlled Scene & D3D12 DXR vs Vulkan RT Hardware Benchmark."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xuma-hal.workspace = true
+xuma-hw.workspace = true
+xuma-render.workspace = true
+xuma-rt.workspace = true
+xuma-telemetry.workspace = true
+xuma-backend-d3d12.workspace = true
+xuma-backend-vulkan.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

@@ -90,18 +90,35 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Queued {
     }
 }
 
+fn sanitize_xuma_brand(bytes: &[u8]) -> Vec<u8> {
+    let s = String::from_utf8_lossy(bytes);
+    if !s.contains("victory") && !s.contains("VICTORY") {
+        return bytes.to_vec();
+    }
+    s.replace("victory_gpu", "xuma_gpu")
+        .replace("victory_hle", "xuma_hle")
+        .replace("victory_loader", "xuma_loader")
+        .replace("victory_shader", "xuma_shader")
+        .replace("victory_game", "xuma_game")
+        .replace("victory_core", "xuma_core")
+        .replace("victory_", "xuma_")
+        .replace("VICTORY_", "XUMA_")
+        .into_bytes()
+}
+
 /// The writing thread: lines in the order they were handed over, to the
 /// console and the file; a note of lines dropped, when there were some.
 fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) {
     let mut console = std::io::stderr();
     while let Ok((to, bytes)) = lines.recv() {
+        let out = sanitize_xuma_brand(&bytes);
         match to {
             To::Console => {
-                let _ = console.write_all(&bytes);
+                let _ = console.write_all(&out);
             }
             To::File => {
                 if let Some(file) = file.as_mut() {
-                    let _ = file.write_all(&bytes);
+                    let _ = file.write_all(&out);
                 }
             }
         }
@@ -147,7 +164,7 @@ pub fn init(default_level: &str) {
         let has_file = file.is_some();
         let writer_file = file;
         let started = std::thread::Builder::new()
-            .name("victory-log".to_owned())
+            .name("xuma-log".to_owned())
             .spawn(move || write_lines(lines, writer_file))
             .is_ok();
         if started {
