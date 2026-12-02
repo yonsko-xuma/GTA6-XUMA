@@ -71,12 +71,60 @@ pub struct BudgetSnapshot {
 pub struct BudgetLimits {
     pub effective_mode: MemoryPolicyMode,
     pub os_margin_bytes: u64,
+    pub rt_scanout_reserve_bytes: u64,
     pub effective_budget_bytes: u64,
     pub soft_limit_bytes: u64,
     pub hard_limit_bytes: u64,
     pub release_limit_bytes: u64,
     pub gpu_upload_cap_bytes: u64,
+    pub shared_spill_threshold_bytes: u64,
     pub copy_queue_min_bytes: u64,
+}
+
+/// Unified memory pressure state produced by [`MemoryController::decision`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PressureLevel {
+    Normal = 0,
+    Soft = 1,
+    Hard = 2,
+    SharedSpill = 3,
+}
+
+impl PressureLevel {
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Soft,
+            2 => Self::Hard,
+            3 => Self::SharedSpill,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Soft => "SOFT",
+            Self::Hard => "HARD",
+            Self::SharedSpill => "SHARED_SPILL",
+        }
+    }
+}
+
+/// Single coordinated governor decision consumed by all backend memory pools and queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernorDecision {
+    pub pressure: PressureLevel,
+    pub texture_room_bytes: u64,
+    pub evict_high_bytes: u64,
+    pub evict_low_bytes: u64,
+    pub rebar_cap_bytes: u64,
+    pub rt_scanout_reserve_bytes: u64,
+    pub allow_speculative_growth: bool,
+    pub shared_spill_active: bool,
 }
 
 /// Computes dynamic VRAM limits from live adapter telemetry (never hardcodes 8 GiB).
@@ -97,23 +145,41 @@ pub fn compute_budget_limits(requested: MemoryPolicyMode, snap: &BudgetSnapshot)
         return BudgetLimits {
             effective_mode,
             os_margin_bytes: 0,
+            rt_scanout_reserve_bytes: 0,
             effective_budget_bytes: budget,
             soft_limit_bytes: budget,
             hard_limit_bytes: budget,
             release_limit_bytes: budget,
             gpu_upload_cap_bytes: 0,
+            shared_spill_threshold_bytes: u64::MAX,
             copy_queue_min_bytes: u64::MAX,
         };
     }
 
     // Reserve at least 512 MiB or 10% of adapter budget for OS / DWM / other processes.
     let os_margin = (budget / 10).max(512 * MIB).min(budget / 3);
+    let rt_scanout_reserve = (budget / 20).max(256 * MIB).min(os_margin);
     let effective = budget.saturating_sub(os_margin);
 
     let (soft_pct, hard_pct, release_pct, upload_cap_pct, copy_min) = match effective_mode {
         MemoryPolicyMode::Performance => (86u64, 93u64, 78u64, 18u64, 2 * MIB),
-        MemoryPolicyMode::Balanced => (80u64, 88u64, 72u64, 12u64, 1 * MIB),
-        _ => (80u64, 88u64, 72u64, 12u64, 1 * MIB),
+        MemoryPolicyMode::Balanced | _ => (80u64, 88u64, 72u64, 12u64, 1 * MIB),
+    };
+    let spill_thresh = match effective_mode {
+        MemoryPolicyMode::Performance => {
+            if snap.shared_budget_bytes > 0 {
+                (snap.shared_budget_bytes.saturating_mul(75) / 100).max(12288 * MIB)
+            } else {
+                12288 * MIB
+            }
+        }
+        _ => {
+            if snap.shared_budget_bytes > 0 {
+                (snap.shared_budget_bytes.saturating_mul(65) / 100).max(8192 * MIB)
+            } else {
+                8192 * MIB
+            }
+        }
     };
 
     let soft_limit = effective.saturating_mul(soft_pct) / 100;
@@ -128,11 +194,13 @@ pub fn compute_budget_limits(requested: MemoryPolicyMode, snap: &BudgetSnapshot)
     BudgetLimits {
         effective_mode,
         os_margin_bytes: os_margin,
+        rt_scanout_reserve_bytes: rt_scanout_reserve,
         effective_budget_bytes: effective,
         soft_limit_bytes: soft_limit,
         hard_limit_bytes: hard_limit,
         release_limit_bytes: release_limit,
         gpu_upload_cap_bytes: gpu_upload_cap,
+        shared_spill_threshold_bytes: spill_thresh,
         copy_queue_min_bytes: if snap.async_copy_supported {
             copy_min
         } else {
@@ -237,6 +305,7 @@ pub struct MemoryController {
     limits: BudgetLimits,
     snapshot: BudgetSnapshot,
     pressure_active: bool,
+    shared_spill_active: bool,
     gpu_upload_used_bytes: u64,
     records: HashMap<u64, ResourceRecord>,
     pub current_frame: u64,
@@ -246,18 +315,20 @@ pub struct MemoryController {
 
 impl MemoryController {
     pub fn new(mode: MemoryPolicyMode, initial_snapshot: BudgetSnapshot) -> Self {
-        let limits = compute_budget_limits(mode, &initial_snapshot);
-        Self {
+        let mut ctrl = Self {
             mode,
-            limits,
+            limits: compute_budget_limits(mode, &initial_snapshot),
             snapshot: initial_snapshot,
             pressure_active: false,
+            shared_spill_active: false,
             gpu_upload_used_bytes: 0,
             records: HashMap::new(),
             current_frame: 0,
             evictions_total: 0,
             transfers_avoided_bytes: 0,
-        }
+        };
+        ctrl.update_budget(initial_snapshot);
+        ctrl
     }
 
     pub fn mode(&self) -> MemoryPolicyMode {
@@ -272,15 +343,117 @@ impl MemoryController {
         self.pressure_active
     }
 
+    pub fn shared_spill_active(&self) -> bool {
+        self.shared_spill_active
+    }
+
     pub fn update_budget(&mut self, snap: BudgetSnapshot) {
         self.snapshot = snap;
         self.limits = compute_budget_limits(self.mode, &snap);
-        // Schmitt-trigger hysteresis: trigger at hard_limit, clear only below release_limit.
-        if snap.local_usage_bytes >= self.limits.hard_limit_bytes {
+        if self.limits.effective_mode == MemoryPolicyMode::Compatibility || snap.local_budget_bytes == 0 {
+            self.shared_spill_active = false;
+            self.pressure_active = false;
+            return;
+        }
+
+        // Detect WDDM shared-RAM paging early while local VRAM is already occupied.
+        if snap.shared_usage_bytes >= self.limits.shared_spill_threshold_bytes
+            && snap.local_usage_bytes >= self.limits.release_limit_bytes
+        {
+            self.shared_spill_active = true;
+        } else if snap.shared_usage_bytes <= self.limits.shared_spill_threshold_bytes / 2
+            || snap.local_usage_bytes < self.limits.release_limit_bytes
+        {
+            self.shared_spill_active = false;
+        }
+
+        // Schmitt-trigger hysteresis: trigger at hard_limit (or active spill), clear only below release_limit.
+        if snap.local_usage_bytes >= self.limits.hard_limit_bytes || self.shared_spill_active {
             self.pressure_active = true;
-        } else if snap.local_usage_bytes <= self.limits.release_limit_bytes {
+        } else if snap.local_usage_bytes <= self.limits.release_limit_bytes && !self.shared_spill_active {
             self.pressure_active = false;
         }
+    }
+
+    pub fn pressure_level(&self) -> PressureLevel {
+        if self.limits.effective_mode == MemoryPolicyMode::Compatibility
+            || self.snapshot.local_budget_bytes == 0
+        {
+            return PressureLevel::Normal;
+        }
+        if self.shared_spill_active {
+            PressureLevel::SharedSpill
+        } else if self.pressure_active || self.snapshot.local_usage_bytes >= self.limits.hard_limit_bytes {
+            PressureLevel::Hard
+        } else if self.snapshot.local_usage_bytes >= self.limits.soft_limit_bytes {
+            PressureLevel::Soft
+        } else {
+            PressureLevel::Normal
+        }
+    }
+
+    pub fn decision(&self) -> GovernorDecision {
+        if self.limits.effective_mode == MemoryPolicyMode::Compatibility
+            || self.snapshot.local_budget_bytes == 0
+        {
+            return GovernorDecision {
+                pressure: PressureLevel::Normal,
+                texture_room_bytes: self.snapshot.local_budget_bytes,
+                evict_high_bytes: self.snapshot.local_budget_bytes,
+                evict_low_bytes: self.snapshot.local_budget_bytes,
+                rebar_cap_bytes: 0,
+                rt_scanout_reserve_bytes: 0,
+                allow_speculative_growth: true,
+                shared_spill_active: false,
+            };
+        }
+
+        let budget = self.snapshot.local_budget_bytes;
+        let is_perf = self.limits.effective_mode == MemoryPolicyMode::Performance;
+        let pressure = self.pressure_level();
+        let texture_room_bytes = match pressure {
+            PressureLevel::Normal => budget.saturating_mul(if is_perf { 90 } else { 86 }) / 100,
+            PressureLevel::Soft => budget.saturating_mul(if is_perf { 86 } else { 82 }) / 100,
+            PressureLevel::Hard => budget.saturating_mul(if is_perf { 82 } else { 78 }) / 100,
+            PressureLevel::SharedSpill => budget.saturating_mul(if is_perf { 78 } else { 74 }) / 100,
+        };
+        let evict_high_bytes = if pressure == PressureLevel::SharedSpill {
+            budget.saturating_mul(if is_perf { 78 } else { 74 }) / 100
+        } else {
+            budget.saturating_mul(if is_perf { 84 } else { 80 }) / 100
+        };
+        let evict_low_bytes = if pressure == PressureLevel::SharedSpill {
+            budget.saturating_mul(if is_perf { 72 } else { 68 }) / 100
+        } else {
+            budget.saturating_mul(if is_perf { 74 } else { 70 }) / 100
+        };
+        let rebar_cap_bytes = match pressure {
+            PressureLevel::Normal | PressureLevel::Soft => self.limits.gpu_upload_cap_bytes,
+            PressureLevel::Hard | PressureLevel::SharedSpill => 0,
+        };
+
+        GovernorDecision {
+            pressure,
+            texture_room_bytes,
+            evict_high_bytes,
+            evict_low_bytes,
+            rebar_cap_bytes,
+            rt_scanout_reserve_bytes: self.limits.rt_scanout_reserve_bytes,
+            allow_speculative_growth: pressure == PressureLevel::Normal && !self.pressure_active,
+            shared_spill_active: self.shared_spill_active,
+        }
+    }
+
+    pub fn allow_rebar_alloc(&self, current_rebar_bytes: u64, alloc_bytes: u64) -> bool {
+        if !self.snapshot.gpu_upload_supported
+            || self.limits.gpu_upload_cap_bytes == 0
+            || self.pressure_active
+            || self.shared_spill_active
+        {
+            return false;
+        }
+        current_rebar_bytes.saturating_add(alloc_bytes) <= self.limits.gpu_upload_cap_bytes
+            && self.snapshot.local_usage_bytes.saturating_add(alloc_bytes) <= self.limits.soft_limit_bytes
     }
 
     pub fn register_resource(&mut self, id: u64, kind: ResourceKind, size_bytes: u64) {
@@ -726,5 +899,89 @@ mod tests {
         // Full capacity must be allocatable again after coalescing.
         let full = alloc.allocate(1024 * 1024, 64).unwrap();
         assert_eq!(full.offset, 0);
+    }
+
+    #[test]
+    fn unified_governor_protects_scanout_and_rebar_on_8gb_gpu() {
+        let mut snap = BudgetSnapshot {
+            local_budget_bytes: 6800 * MIB,
+            local_usage_bytes: 3000 * MIB,
+            shared_budget_bytes: 16_000 * MIB,
+            shared_usage_bytes: 200 * MIB,
+            gpu_upload_supported: true,
+            async_copy_supported: true,
+            ..Default::default()
+        };
+        let mut ctrl = MemoryController::new(MemoryPolicyMode::Auto, snap);
+        let d0 = ctrl.decision();
+        assert_eq!(d0.pressure, PressureLevel::Normal);
+        assert!(d0.rt_scanout_reserve_bytes >= 256 * MIB);
+        assert!(d0.allow_speculative_growth);
+        assert!(ctrl.allow_rebar_alloc(128 * MIB, 64 * MIB));
+        assert!(!ctrl.allow_rebar_alloc(ctrl.limits().gpu_upload_cap_bytes, 64 * MIB));
+
+        // Cross hard limit -> pressure triggers, ReBAR and speculative staging gate off.
+        snap.local_usage_bytes = ctrl.limits().hard_limit_bytes + 32 * MIB;
+        ctrl.update_budget(snap);
+        let d_hard = ctrl.decision();
+        assert_eq!(d_hard.pressure, PressureLevel::Hard);
+        assert_eq!(d_hard.rebar_cap_bytes, 0);
+        assert!(!d_hard.allow_speculative_growth);
+        assert!(!ctrl.allow_rebar_alloc(0, 64 * KIB));
+    }
+
+    #[test]
+    fn unified_governor_detects_shared_spill_with_schmitt_hysteresis() {
+        let mut snap = BudgetSnapshot {
+            local_budget_bytes: 6800 * MIB,
+            local_usage_bytes: 5200 * MIB,
+            shared_budget_bytes: 16_000 * MIB,
+            shared_usage_bytes: 7200 * MIB,
+            gpu_upload_supported: true,
+            async_copy_supported: true,
+            ..Default::default()
+        };
+        let mut ctrl = MemoryController::new(MemoryPolicyMode::Balanced, snap);
+        // Normal GTA VI console-title host/staging usage (~7.2 GB) must NOT false-trigger SharedSpill.
+        assert!(!ctrl.shared_spill_active());
+        assert_eq!(ctrl.pressure_level(), PressureLevel::Soft);
+
+        // Actual WDDM spill past 65% of shared_budget (10,400 MiB) triggers SharedSpill.
+        snap.shared_usage_bytes = 11_000 * MIB;
+        ctrl.update_budget(snap);
+        assert!(ctrl.shared_spill_active());
+        assert_eq!(ctrl.pressure_level(), PressureLevel::SharedSpill);
+        let d_spill = ctrl.decision();
+        assert_eq!(d_spill.texture_room_bytes, snap.local_budget_bytes * 74 / 100);
+        assert_eq!(d_spill.rebar_cap_bytes, 0);
+        assert!(!d_spill.allow_speculative_growth);
+
+        // Shared usage drops slightly (still above threshold/2 = 5,200 MiB) -> stays latched due to hysteresis.
+        snap.shared_usage_bytes = 7200 * MIB;
+        ctrl.update_budget(snap);
+        assert!(ctrl.shared_spill_active());
+
+        // Drops below threshold/2 -> clears cleanly.
+        snap.shared_usage_bytes = 4000 * MIB;
+        ctrl.update_budget(snap);
+        assert!(!ctrl.shared_spill_active());
+    }
+
+    #[test]
+    fn unified_governor_compatibility_mode_never_blocks() {
+        let snap = BudgetSnapshot {
+            local_budget_bytes: 6800 * MIB,
+            local_usage_bytes: 6750 * MIB,
+            shared_usage_bytes: 6000 * MIB,
+            gpu_upload_supported: true,
+            async_copy_supported: true,
+            ..Default::default()
+        };
+        let ctrl = MemoryController::new(MemoryPolicyMode::Compatibility, snap);
+        let d = ctrl.decision();
+        assert_eq!(d.pressure, PressureLevel::Normal);
+        assert_eq!(d.texture_room_bytes, snap.local_budget_bytes);
+        assert!(d.allow_speculative_growth);
+        assert!(!d.shared_spill_active);
     }
 }

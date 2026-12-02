@@ -2707,7 +2707,8 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     let percent = (live != 0 && live != u64::MAX).then_some(live);
     let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
     let base = room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available());
-    crate::xuma_bridge::adjusted_texture_room_line(budget, base)
+    let adjusted = crate::xuma_bridge::adjusted_texture_room_line(budget, base);
+    crate::xuma_engine_bridge::governor_texture_room_bytes(adjusted)
 }
 
 #[cfg(any(windows, test))]
@@ -3673,6 +3674,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
             let high = high.min(line_pct);
             let low = low.min(high.saturating_sub(6).max(40));
+            let (high, low) = crate::xuma_engine_bridge::governor_evict_pcts(budget, high, low);
             let used = used.saturating_sub(crate::pool::texture_room());
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);

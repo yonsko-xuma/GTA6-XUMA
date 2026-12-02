@@ -851,6 +851,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     {
         return None;
     }
+    if !crate::xuma_engine_bridge::allow_rebar_window(WINDOW_MAPPED_BYTES.load(Ordering::Relaxed), size) {
+        return None;
+    }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;

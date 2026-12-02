@@ -49,7 +49,7 @@ static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    let pressure = crate::residency::pressured();
+    let pressure = crate::residency::pressured() || crate::xuma_engine_bridge::is_under_pressure();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
     let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
@@ -858,7 +858,10 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
+        if speculative
+            && (!crate::residency::allow_staging_growth(false)
+                || !crate::xuma_engine_bridge::allow_speculative_growth())
+        {
             return BlockGrowth::Deferred;
         }
         let made = host.upload_buffer(BLOCK).map(|(buffer, data)| {

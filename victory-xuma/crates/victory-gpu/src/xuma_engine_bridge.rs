@@ -10,11 +10,12 @@
 //!   Dropped draws exported automatically to `%LOCALAPPDATA%\XUMA\xuma-scarlet-telemetry.csv`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use victory_formats::texture::{Dimension, Layout};
-use xuma_mem::{BudgetSnapshot, MIB, MemoryPolicyMode, compute_budget_limits};
+use xuma_mem::{BudgetSnapshot, MIB, MemoryController, MemoryPolicyMode, PressureLevel};
 use xuma_stream::{RamTextureCache, TextureKey};
 use xuma_telemetry::FrameTimeRecorder;
 
@@ -34,6 +35,7 @@ pub(crate) enum CacheLookup {
 
 struct XumaBridgeState {
     ram_cache: RamTextureCache,
+    controller: MemoryController,
     recorder: FrameTimeRecorder,
     last_csv_export: Instant,
     csv_path: PathBuf,
@@ -52,6 +54,19 @@ struct XumaBridgeState {
 static BRIDGE: OnceLock<Mutex<XumaBridgeState>> = OnceLock::new();
 static CONSOLE_TAG: OnceLock<u8> = OnceLock::new();
 static CACHE_ENABLED: OnceLock<bool> = OnceLock::new();
+static GOVERNOR_ENABLED: OnceLock<bool> = OnceLock::new();
+
+// Lock-free published snapshot of the latest `xuma_mem::GovernorDecision` for hot paths.
+static GOV_READY: AtomicBool = AtomicBool::new(false);
+static GOV_TEXTURE_ROOM: AtomicU64 = AtomicU64::new(0);
+static GOV_EVICT_HIGH: AtomicU64 = AtomicU64::new(0);
+static GOV_EVICT_LOW: AtomicU64 = AtomicU64::new(0);
+static GOV_REBAR_CAP: AtomicU64 = AtomicU64::new(0);
+static GOV_SOFT_LIMIT: AtomicU64 = AtomicU64::new(0);
+static GOV_LOCAL_USAGE: AtomicU64 = AtomicU64::new(0);
+static GOV_PRESSURE_LEVEL: AtomicU32 = AtomicU32::new(0);
+static GOV_ALLOW_SPECULATIVE: AtomicBool = AtomicBool::new(true);
+static GOV_SHARED_SPILL: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 pub(crate) fn detile_cache_enabled() -> bool {
@@ -60,6 +75,77 @@ pub(crate) fn detile_cache_enabled() -> bool {
             .map(|v| v.trim() != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true)
     })
+}
+
+#[inline]
+pub(crate) fn unified_governor_enabled() -> bool {
+    *GOVERNOR_ENABLED.get_or_init(|| {
+        std::env::var("XUMA_UNIFIED_GOVERNOR")
+            .map(|v| v.trim() != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+/// Phase F1 lock-free seam for `resource::room_line`: caps texture pool room under pressure/spill.
+#[inline]
+pub(crate) fn governor_texture_room_bytes(base_line: u64) -> u64 {
+    if !unified_governor_enabled() || !GOV_READY.load(Ordering::Acquire) {
+        return base_line;
+    }
+    let room = GOV_TEXTURE_ROOM.load(Ordering::Relaxed);
+    if room > 0 { base_line.min(room) } else { base_line }
+}
+
+/// Phase F1 lock-free seam for `resource::slot_evict`: tightens eviction watermarks under Hard/SharedSpill.
+#[inline]
+pub(crate) fn governor_evict_pcts(budget: u64, high_pct: u64, low_pct: u64) -> (u64, u64) {
+    if !unified_governor_enabled()
+        || !GOV_READY.load(Ordering::Acquire)
+        || budget == 0
+        || GOV_PRESSURE_LEVEL.load(Ordering::Relaxed) < PressureLevel::Hard.as_u32()
+    {
+        return (high_pct, low_pct);
+    }
+    let gov_high = (GOV_EVICT_HIGH.load(Ordering::Relaxed).saturating_mul(100) / budget).clamp(50, 97);
+    let gov_low = (GOV_EVICT_LOW.load(Ordering::Relaxed).saturating_mul(100) / budget)
+        .clamp(40, gov_high.saturating_sub(1));
+    (high_pct.min(gov_high), low_pct.min(gov_low))
+}
+
+/// Phase F1 lock-free seam for `shadow::window_mapped_for`: bounds ReBAR allocations within `rebar_cap_bytes`.
+#[inline]
+pub(crate) fn allow_rebar_window(current_rebar_bytes: u64, alloc_bytes: u64) -> bool {
+    if !unified_governor_enabled() || !GOV_READY.load(Ordering::Acquire) {
+        return true;
+    }
+    let shared_spill = GOV_SHARED_SPILL.load(Ordering::Relaxed);
+    let pressure = GOV_PRESSURE_LEVEL.load(Ordering::Relaxed);
+    let cap = GOV_REBAR_CAP.load(Ordering::Relaxed);
+    let local_usage = GOV_LOCAL_USAGE.load(Ordering::Relaxed);
+    let soft_limit = GOV_SOFT_LIMIT.load(Ordering::Relaxed);
+    !shared_spill
+        && pressure <= PressureLevel::Soft.as_u32()
+        && cap > 0
+        && current_rebar_bytes.saturating_add(alloc_bytes) <= cap
+        && local_usage.saturating_add(alloc_bytes) <= soft_limit
+}
+
+/// Phase F1 lock-free seam for `pool::staging`: defers speculative staging growth above normal pressure.
+#[inline]
+pub(crate) fn allow_speculative_growth() -> bool {
+    if !unified_governor_enabled() || !GOV_READY.load(Ordering::Acquire) {
+        return true;
+    }
+    GOV_ALLOW_SPECULATIVE.load(Ordering::Relaxed)
+}
+
+/// Phase F1 lock-free seam for `pool::room`: surfaces Hard/SharedSpill pressure to slab reclamation.
+#[inline]
+pub(crate) fn is_under_pressure() -> bool {
+    if !unified_governor_enabled() || !GOV_READY.load(Ordering::Acquire) {
+        return false;
+    }
+    GOV_PRESSURE_LEVEL.load(Ordering::Relaxed) >= PressureLevel::Hard.as_u32()
 }
 
 fn console_tag() -> u8 {
@@ -87,13 +173,19 @@ fn bridge() -> &'static Mutex<XumaBridgeState> {
     BRIDGE.get_or_init(|| {
         let home = resolve_xuma_home();
         let csv_path = home.join("xuma-scarlet-telemetry.csv");
+        let mode_raw = std::env::var("VICTORY_XAMC").unwrap_or_default();
         tracing::info!(
             cache_enabled = detile_cache_enabled(),
+            unified_governor = unified_governor_enabled(),
             csv_path = %csv_path.display(),
-            "[XUMA-ENGINE] Runtime bridge v3 initialized (zero-sync-IO L2=128MB RAM LRU + once-per-texture blake3 + live FPS telemetry)"
+            "[XUMA-ENGINE] Runtime bridge v3 initialized (zero-sync-IO L2=128MB RAM LRU + unified governor + live FPS telemetry)"
         );
         Mutex::new(XumaBridgeState {
             ram_cache: RamTextureCache::new(128 * MIB),
+            controller: MemoryController::new(
+                MemoryPolicyMode::parse(&mode_raw),
+                BudgetSnapshot::default(),
+            ),
             recorder: FrameTimeRecorder::new(2048),
             last_csv_export: Instant::now(),
             csv_path,
@@ -274,17 +366,36 @@ pub(crate) fn on_frame_tick(
         return;
     };
 
-    let limits = compute_budget_limits(
-        MemoryPolicyMode::parse(mode_str),
-        &BudgetSnapshot {
-            local_budget_bytes: local_budget,
-            local_usage_bytes: local_usage,
-            shared_budget_bytes: shared_budget,
-            shared_usage_bytes: shared_usage,
-            process_ram_bytes: proc_ram_bytes,
-            gpu_upload_supported,
-            async_copy_supported: true,
-        },
+    let mode = MemoryPolicyMode::parse(mode_str);
+    let snap = BudgetSnapshot {
+        local_budget_bytes: local_budget,
+        local_usage_bytes: local_usage,
+        shared_budget_bytes: shared_budget,
+        shared_usage_bytes: shared_usage,
+        process_ram_bytes: proc_ram_bytes,
+        gpu_upload_supported,
+        async_copy_supported: true,
+    };
+    if st.controller.mode() != mode {
+        st.controller = MemoryController::new(mode, snap);
+    } else {
+        st.controller.update_budget(snap);
+    }
+
+    let limits = st.controller.limits();
+    let dec = st.controller.decision();
+    GOV_TEXTURE_ROOM.store(dec.texture_room_bytes, Ordering::Relaxed);
+    GOV_EVICT_HIGH.store(dec.evict_high_bytes, Ordering::Relaxed);
+    GOV_EVICT_LOW.store(dec.evict_low_bytes, Ordering::Relaxed);
+    GOV_REBAR_CAP.store(dec.rebar_cap_bytes, Ordering::Relaxed);
+    GOV_SOFT_LIMIT.store(limits.soft_limit_bytes, Ordering::Relaxed);
+    GOV_LOCAL_USAGE.store(local_usage, Ordering::Relaxed);
+    GOV_PRESSURE_LEVEL.store(dec.pressure.as_u32(), Ordering::Relaxed);
+    GOV_ALLOW_SPECULATIVE.store(dec.allow_speculative_growth, Ordering::Relaxed);
+    GOV_SHARED_SPILL.store(dec.shared_spill_active, Ordering::Relaxed);
+    GOV_READY.store(
+        local_budget > 0 && dec.texture_room_bytes > 0,
+        Ordering::Release,
     );
 
     if st.last_csv_export.elapsed().as_secs() >= 5 {
@@ -303,7 +414,11 @@ pub(crate) fn on_frame_tick(
             dropped = format!("{:.0}", st.live_dropped),
             vram_mb = local_usage >> 20,
             soft_limit_mb = limits.soft_limit_bytes >> 20,
+            gov_room_mb = dec.texture_room_bytes >> 20,
+            rebar_cap_mb = dec.rebar_cap_bytes >> 20,
             shared_mb = shared_usage >> 20,
+            pressure = dec.pressure.as_str(),
+            shared_spill = dec.shared_spill_active,
             l2_hits = st.l2_hits,
             cache_hit_pct = format!("{hit_pct:.1}"),
             saved_mb = st.bytes_saved_detile >> 20,
@@ -311,8 +426,8 @@ pub(crate) fn on_frame_tick(
         );
 
         let csv = format!(
-            "mode,samples,live_fps,live_frame_ms,live_cpu_ms,live_gpu_ms,live_draws,live_dropped,avg_fps,avg_ms,p95_ms,p99_ms,one_pct_low_fps,stutters,vram_used_mb,vram_budget_mb,soft_limit_mb,ram_mb,shared_mb,l2_hits,misses,cache_hit_pct,saved_detile_mb\n\
-             {},{},{:.2},{:.2},{:.2},{:.2},{:.0},{:.0},{:.2},{:.3},{:.3},{:.3},{:.2},{},{},{},{},{},{},{},{},{:.1},{}\n",
+            "mode,samples,live_fps,live_frame_ms,live_cpu_ms,live_gpu_ms,live_draws,live_dropped,avg_fps,avg_ms,p95_ms,p99_ms,one_pct_low_fps,stutters,vram_used_mb,vram_budget_mb,soft_limit_mb,gov_room_mb,rebar_cap_mb,pressure,shared_spill,ram_mb,shared_mb,l2_hits,misses,cache_hit_pct,saved_detile_mb\n\
+             {},{},{:.2},{:.2},{:.2},{:.2},{:.0},{:.0},{:.2},{:.3},{:.3},{:.3},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{:.1},{}\n",
             limits.effective_mode.as_str(),
             stats.sample_count,
             st.live_fps,
@@ -330,6 +445,10 @@ pub(crate) fn on_frame_tick(
             local_usage >> 20,
             local_budget >> 20,
             limits.soft_limit_bytes >> 20,
+            dec.texture_room_bytes >> 20,
+            dec.rebar_cap_bytes >> 20,
+            dec.pressure.as_str(),
+            u8::from(dec.shared_spill_active),
             proc_ram_bytes >> 20,
             shared_usage >> 20,
             st.l2_hits,

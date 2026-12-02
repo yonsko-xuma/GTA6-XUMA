@@ -29,7 +29,7 @@ if ($updated -ne $text) {
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Verify required runtime files (NEVER include game_scarlett_master.exe or .rpf!)
-$required = @("GTA6-XUMA.exe", "victory-xuma.exe", "xuma.dll", "LEIA-ME.txt")
+$required = @("GTA6-XUMA.exe", "xuma-runtime.exe", "xuma.dll", "LEIA-ME.txt")
 foreach ($f in $required) {
     $p = Join-Path $distDir $f
     if (-not (Test-Path $p)) {
