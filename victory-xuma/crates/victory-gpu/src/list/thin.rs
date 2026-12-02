@@ -273,8 +273,20 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
-/// Lists of ours nobody uses, closed.
+/// Lists of ours nobody uses, closed (direct and compute kept apart).
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static BACKS_COMPUTE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn backs_pool(kind: u32) -> &'static Mutex<Vec<usize>> {
+    #[cfg(windows)]
+    if crate::host::two_queues::exec_on()
+        && kind == crate::host::two_queues::COMPUTE
+        && crate::host::host().is_some_and(crate::host::Host::has_async_compute)
+    {
+        return &BACKS_COMPUTE;
+    }
+    &BACKS
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
@@ -453,7 +465,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            held(backs_pool(self.kind)).push(inner.back);
         }
     }
 }
@@ -477,7 +489,7 @@ fn back_list(_kind: u32) -> This {
 /// A list of ours, closed.
 #[cfg(not(test))]
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    if let Some(back) = held(backs_pool(kind)).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;

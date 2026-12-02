@@ -32,7 +32,7 @@ use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use xuma_hal::{
     BackendKind, BufferId, FenceId, GfxCapabilities, GfxDevice, HalError, MemoryBudgetInfo,
-    MemoryTier, ResourceKind, TransferRoute,
+    MemoryTier, ResourceKind, TransferRoute, UploadTicket,
 };
 use xuma_telemetry::{FrameTimeRecorder, FrameTimeStats};
 
@@ -501,6 +501,24 @@ struct VkTransferRing {
 
 unsafe impl Send for VkTransferRing {}
 
+struct VkAsyncSlot {
+    staging: VkBufferAlloc,
+    staging_ptr: *mut u8,
+    cap: u64,
+    pool: VkCommandPool,
+    cmd: VkCommandBuffer,
+    fence: u64,
+}
+
+struct VkAsyncUploadRing {
+    slots: Vec<VkAsyncSlot>,
+    next_slot: usize,
+    sem: VkSemaphore,
+    next_val: u64,
+}
+
+unsafe impl Send for VkAsyncUploadRing {}
+
 pub struct VulkanDevice {
     lib: *mut c_void,
     pub(crate) instance: VkInstance,
@@ -525,6 +543,7 @@ pub struct VulkanDevice {
     buffers: Mutex<HashMap<u64, VkBufferAlloc>>,
     semaphores: Mutex<HashMap<u64, VkSemaphore>>,
     xfer: Mutex<Option<VkTransferRing>>,
+    async_ring: Mutex<Option<VkAsyncUploadRing>>,
 }
 
 // SAFETY: Vulkan handles are synchronized via internal Mutexes and destroyed in reverse acquisition order on Drop.
@@ -535,6 +554,19 @@ impl Drop for VulkanDevice {
     fn drop(&mut self) {
         unsafe {
             let _ = (self.fns.device_wait_idle)(self.device);
+        }
+        if let Ok(mut ar) = self.async_ring.lock() {
+            if let Some(ring) = ar.take() {
+                unsafe {
+                    for s in ring.slots {
+                        (self.fns.destroy_pool)(self.device, s.pool, null());
+                        (self.fns.unmap_mem)(self.device, s.staging.memory);
+                        (self.fns.destroy_buffer)(self.device, s.staging.buffer, null());
+                        (self.fns.free_mem)(self.device, s.staging.memory, null());
+                    }
+                    (self.fns.destroy_sem)(self.device, ring.sem, null());
+                }
+            }
         }
         if let Ok(mut x) = self.xfer.lock() {
             if let Some(ring) = x.take() {
@@ -992,6 +1024,7 @@ impl VulkanDevice {
             buffers: Mutex::new(HashMap::new()),
             semaphores: Mutex::new(HashMap::new()),
             xfer: Mutex::new(None),
+            async_ring: Mutex::new(None),
         })
     }
 
@@ -2030,6 +2063,191 @@ impl VulkanDevice {
             verified_exact,
         })
     }
+
+    /// Submits a non-blocking DMA copy into `dst` using a persistent N=3 staging ring on `dma_queue`
+    /// and returns an [`UploadTicket`]. Honors `XUMA_SYNC_UPLOAD=1` to force inline wait.
+    pub fn submit_upload_async(&self, dst: BufferId, data: &[u8]) -> Result<UploadTicket, HalError> {
+        let dst_buf = {
+            let map = self.buffers.lock().unwrap();
+            map.get(&dst.0)
+                .ok_or(HalError::InvalidHandle(dst.0))?
+                .buffer
+        };
+        let len = data.len() as u64;
+        if len == 0 {
+            return Ok(UploadTicket(0));
+        }
+        let mut guard = self.async_ring.lock().unwrap();
+        if guard.is_none() {
+            let cap = len.max(4 << 20);
+            let sem = self.create_timeline_semaphore(0)?;
+            let mut slots = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let staging = self.alloc_raw_buffer(cap, MemoryTier::HostStaging)?;
+                let mut sp: *mut c_void = null_mut();
+                let mut pool: VkCommandPool = 0;
+                let mut cmd: VkCommandBuffer = null_mut();
+                unsafe {
+                    (self.fns.map_mem)(self.device, staging.memory, 0, cap, 0, &mut sp);
+                    (self.fns.create_pool)(
+                        self.device,
+                        &VkCommandPoolCreateInfo {
+                            s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                            p_next: null(),
+                            flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                            queue_family_index: self.dma_family,
+                        },
+                        null(),
+                        &mut pool,
+                    );
+                    (self.fns.alloc_cmds)(
+                        self.device,
+                        &VkCommandBufferAllocateInfo {
+                            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                            p_next: null(),
+                            command_pool: pool,
+                            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                            command_buffer_count: 1,
+                        },
+                        &mut cmd,
+                    );
+                }
+                slots.push(VkAsyncSlot {
+                    staging,
+                    staging_ptr: sp.cast(),
+                    cap,
+                    pool,
+                    cmd,
+                    fence: 0,
+                });
+            }
+            *guard = Some(VkAsyncUploadRing {
+                slots,
+                next_slot: 0,
+                sem,
+                next_val: 0,
+            });
+        }
+
+        let ring = guard.as_mut().unwrap();
+        let idx = ring.next_slot % ring.slots.len();
+        ring.next_slot = (idx + 1) % ring.slots.len();
+
+        let prev_fence = ring.slots[idx].fence;
+        if prev_fence > 0 {
+            let mut completed = 0u64;
+            unsafe { (self.fns.get_sem_val)(self.device, ring.sem, &mut completed) };
+            if completed < prev_fence {
+                self.wait_timeline_semaphore(ring.sem, prev_fence, 5_000_000_000)?;
+            }
+        }
+
+        if ring.slots[idx].cap < len {
+            let old = &mut ring.slots[idx];
+            unsafe {
+                (self.fns.unmap_mem)(self.device, old.staging.memory);
+                (self.fns.destroy_buffer)(self.device, old.staging.buffer, null());
+                (self.fns.free_mem)(self.device, old.staging.memory, null());
+            }
+            let staging = self.alloc_raw_buffer(len, MemoryTier::HostStaging)?;
+            let mut sp: *mut c_void = null_mut();
+            unsafe { (self.fns.map_mem)(self.device, staging.memory, 0, len, 0, &mut sp) };
+            old.staging = staging;
+            old.staging_ptr = sp.cast();
+            old.cap = len;
+        }
+
+        ring.next_val += 1;
+        let sig_val = ring.next_val;
+        let slot = &mut ring.slots[idx];
+        let region = VkBufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: len,
+        };
+        let begin_ci = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: null(),
+        };
+        let tl_submit = VkTimelineSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            p_next: null(),
+            wait_semaphore_value_count: 0,
+            p_wait_semaphore_values: null(),
+            signal_semaphore_value_count: 1,
+            p_signal_semaphore_values: &sig_val,
+        };
+        let si = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: (&raw const tl_submit).cast(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: null(),
+            p_wait_dst_stage_mask: null(),
+            command_buffer_count: 1,
+            p_command_buffers: &slot.cmd,
+            signal_semaphore_count: 1,
+            p_signal_semaphores: &ring.sem,
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), slot.staging_ptr, data.len());
+            (self.fns.reset_cmd)(slot.cmd, 0);
+            (self.fns.begin_cmd)(slot.cmd, &begin_ci);
+            (self.fns.cmd_copy)(slot.cmd, slot.staging.buffer, dst_buf, 1, &region);
+            (self.fns.end_cmd)(slot.cmd);
+            let sres = (self.fns.queue_submit)(self.dma_queue, 1, &si, 0);
+            if sres != VK_SUCCESS {
+                return Err(HalError::Backend(format!("vkQueueSubmit(async_ring): {sres}")));
+            }
+        }
+        slot.fence = sig_val;
+
+        if std::env::var_os("XUMA_SYNC_UPLOAD").is_some_and(|v| v == "1") {
+            self.wait_timeline_semaphore(ring.sem, sig_val, 5_000_000_000)?;
+        }
+        Ok(UploadTicket(sig_val))
+    }
+
+    pub fn is_upload_complete(&self, ticket: UploadTicket) -> Result<bool, HalError> {
+        if ticket.0 == 0 {
+            return Ok(true);
+        }
+        let guard = self.async_ring.lock().unwrap();
+        let Some(ring) = guard.as_ref() else {
+            return Ok(true);
+        };
+        let mut completed = 0u64;
+        let res = unsafe { (self.fns.get_sem_val)(self.device, ring.sem, &mut completed) };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkGetSemaphoreCounterValue: {res}")));
+        }
+        Ok(completed >= ticket.0)
+    }
+
+    pub fn wait_upload(&self, ticket: UploadTicket, timeout_ms: u32) -> Result<bool, HalError> {
+        if ticket.0 == 0 {
+            return Ok(true);
+        }
+        let sem = {
+            let guard = self.async_ring.lock().unwrap();
+            let Some(ring) = guard.as_ref() else {
+                return Ok(true);
+            };
+            ring.sem
+        };
+        let timeout_ns = (timeout_ms as u64).saturating_mul(1_000_000);
+        let wait_info = VkSemaphoreWaitInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            p_next: null(),
+            flags: 0,
+            semaphore_count: 1,
+            p_semaphores: &sem,
+            p_values: &ticket.0,
+        };
+        let res = unsafe { (self.fns.wait_sems)(self.device, &wait_info, timeout_ns) };
+        Ok(res == VK_SUCCESS)
+    }
 }
 
 impl GfxDevice for VulkanDevice {
@@ -2600,5 +2818,32 @@ mod tests {
         assert!(rep.dedicated_compute_queue);
         assert!(rep.used_sync2);
         assert!(rep.sparse_vram_saved_pct > 75.0);
+    }
+
+    #[test]
+    fn vulkan_async_upload_ring_3_in_flight_exact_readback() {
+        let dev = VulkanDevice::new().expect("Vulkan 1.3 device should initialize on RTX 4060 Ti");
+        let sz = 512 * 1024u64;
+        let bufs: Vec<BufferId> = (0..3)
+            .map(|_| dev.create_buffer(sz, MemoryTier::LocalVram, ResourceKind::StructuredBuffer).unwrap())
+            .collect();
+        let payloads: Vec<Vec<u8>> = (0..3u8)
+            .map(|k| vec![0x30u8 + k; sz as usize])
+            .collect();
+
+        let t0 = dev.submit_upload_async(bufs[0], &payloads[0]).unwrap();
+        let t1 = dev.submit_upload_async(bufs[1], &payloads[1]).unwrap();
+        let t2 = dev.submit_upload_async(bufs[2], &payloads[2]).unwrap();
+        assert!(t0.0 < t1.0 && t1.0 < t2.0);
+        assert!(dev.wait_upload(t2, 5000).unwrap());
+        assert!(dev.is_upload_complete(t0).unwrap());
+        assert!(dev.is_upload_complete(t2).unwrap());
+
+        for i in 0..3 {
+            let mut rb = vec![0u8; sz as usize];
+            dev.readback_from_buffer(bufs[i], &mut rb).unwrap();
+            assert_eq!(rb, payloads[i]);
+            dev.destroy_buffer(bufs[i]).unwrap();
+        }
     }
 }

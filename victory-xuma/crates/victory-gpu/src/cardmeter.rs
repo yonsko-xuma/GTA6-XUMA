@@ -174,6 +174,7 @@ pub(crate) fn line(frames: f64) {
     }
     let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
     let ms = |us: u64| us as f64 / 1e3 / frames;
+    crate::xuma_engine_bridge::record_card_meter(ms(lists_us), ms(sync_us), ms(check_us));
     tracing::info!(
         "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
          {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \

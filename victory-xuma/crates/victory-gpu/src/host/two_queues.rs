@@ -86,6 +86,11 @@ pub(crate) const NOW: u8 = 8;
 /// buffer, unordered access, non-pixel shader resource, indirect argument,
 /// copy destination and source, acceleration structure.
 pub(crate) const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+
+/// True if every bit in `state` is allowed on a D3D12 compute command list.
+pub(crate) fn compute_state(state: u32) -> bool {
+    state & !COMPUTE_STATES == 0
+}
 /// The pixel shader's read state.
 const PIXEL_READ: u32 = 0x80;
 
@@ -134,6 +139,8 @@ pub(crate) struct Ask<'a> {
     /// The number of the submission whose bottom-of-pipe write met a wait
     /// it passed (0: none).
     pub(crate) after: u64,
+    /// Direct pre-work (`card.sync`, `own` card steps) runs before compute on this submission.
+    pub(crate) direct_prework: bool,
 }
 
 /// Where a submission would go: the queue, the value signalled behind it
@@ -209,7 +216,7 @@ impl Plan {
             let at = self.recent.partition_point(|s| s.0 < ask.after);
             behind(self.recent.get(at).copied().filter(|s| s.0 == ask.after), Why::Value);
         }
-        if engine == Engine::Compute && ask.holds & NOW != 0 {
+        if engine == Engine::Compute && (ask.holds & NOW != 0 || ask.direct_prework) {
             // A list of the direct queue's, after everything sent there,
             // with a signal of its own.
             self.sent[Engine::Direct as usize] += 1;
@@ -267,14 +274,18 @@ pub(crate) fn on() -> bool {
             true
         }
         Ok("1") => {
-            tracing::warn!(
-                "VICTORY_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the direct queue"
+            tracing::info!(
+                "VICTORY_ASYNC_QUEUE=1: real hardware compute queue execution enabled beside direct queue (fallback: VICTORY_ASYNC_QUEUE=plan)"
             );
             true
         }
         _ => false,
     })
+}
+
+pub(crate) fn exec_on() -> bool {
+    static EXEC_ON: OnceLock<bool> = OnceLock::new();
+    *EXEC_ON.get_or_init(|| std::env::var("VICTORY_ASYNC_QUEUE").as_deref() == Ok("1"))
 }
 
 thread_local! {
@@ -392,9 +403,20 @@ const COMPUTE_WAITS: usize = 11;
 const WAITS: usize = 12;
 
 /// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
-/// `card` and `steps` as there, `lists` its host lists, `finished` as there.
-pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
-    let title = probe.title.map(|t| t.0);
+/// `card` and `steps` as there, `lists` its host lists, `finished` as there,
+/// `direct_prework` when direct work (`card.sync`, `own`) precedes compute on this submission,
+/// and `force_direct` to override placement onto Direct (e.g. if async compute queue is unavailable).
+pub(crate) fn place(
+    probe: Probe,
+    number: u64,
+    card: bool,
+    steps: bool,
+    lists: usize,
+    finished: u64,
+    direct_prework: bool,
+    force_direct: bool,
+) -> Placed {
+    let title = if force_direct { Some(0) } else { probe.title.map(|t| t.0) };
     let ask = Ask {
         number,
         title,
@@ -404,6 +426,7 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
         tiles: TILES.load(Relaxed) != probe.tiles,
         textures: &probe.textures,
         after: probe.title.map_or(0, |t| t.1),
+        direct_prework,
     };
     let placed = {
         let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
@@ -436,6 +459,7 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
             STATS[COMPUTE_WAITS].fetch_add(1, Relaxed);
         }
     }
+    placed
 }
 
 /// For the frame-rate line.
@@ -445,6 +469,14 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let waits: f64 = s[WAITS..].iter().sum();
+    crate::xuma_engine_bridge::record_two_queues_plan(
+        s[1],
+        s[PLACED],
+        s[FREE],
+        s[HELD],
+        s[HELD + 1],
+        waits,
+    );
     tracing::info!(
         "two host queues, planned per frame (VICTORY_ASYNC_QUEUE; everything runs on the direct queue): submissions of the \
          title's direct queue {:.1}, of its compute queues {:.1} ({:.1} lists), of its copy queues {:.1}, ours or not known {:.1}; \
@@ -490,6 +522,7 @@ mod tests {
             tiles: false,
             textures: &[],
             after: 0,
+            direct_prework: false,
         }
     }
 
@@ -616,6 +649,17 @@ mod tests {
         assert_eq!((n.engine, n.wait), (Engine::Compute, Some((5, Why::Handoff))));
         let after = plan.place(&ask(5, DIRECT), 0);
         assert_eq!(after.value, 6);
+    }
+
+    /// Direct pre-work (`card.sync`, `own`) ahead of a compute submission emits
+    /// a direct handoff fence so the compute queue waits for it.
+    #[test]
+    fn direct_prework_emits_handoff_fence_for_compute() {
+        let mut plan = Plan::default();
+        let d = plan.place(&ask(1, DIRECT), 0);
+        assert_eq!((d.engine, d.value, d.wait), (Engine::Direct, 1, None));
+        let c = plan.place(&Ask { direct_prework: true, ..ask(2, COMPUTE_QUEUE) }, 0);
+        assert_eq!((c.engine, c.value, c.wait), (Engine::Compute, 1, Some((2, Why::Handoff))));
     }
 
     /// The states a list begins and ends a texture with: the compute ones

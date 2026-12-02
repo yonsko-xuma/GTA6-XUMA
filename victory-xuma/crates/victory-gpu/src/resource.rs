@@ -1359,6 +1359,9 @@ pub(crate) struct HostTexture {
     /// physical page footprint used to emit D3D12 aliasing barriers only on
     /// cross-resource write handoffs.
     pub(crate) aliased_rt: Option<crate::alias_rt::AliasFootprint>,
+    /// Which texture pool block holds this copy (if pooled), so eviction can
+    /// drain the sparsest 16 MiB blocks first to return whole heaps to DXGI.
+    pool_placement: Option<crate::pool::PoolPlacement>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2033,7 +2036,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -2060,11 +2063,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, aliased_rt) = match texture {
-            Some(texture) => (Some(texture), None),
+        let (texture, aliased_rt, pool_placement) = match texture {
+            Some(texture) => (Some(texture), None, None),
             None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
-                Some((t, aliased_rt)) => (Some(t), aliased_rt),
-                None => (None, None),
+                Some((t, aliased_rt, pool_placement)) => (Some(t), aliased_rt, pool_placement),
+                None => (None, None, None),
             },
         };
         let Some(texture) = texture else {
@@ -2078,6 +2081,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             (None, Some(fp)) => HostTexture::new_aliased_rt(texture, state, fp),
             (None, None) => HostTexture::new(texture, state),
         };
+        host.pool_placement = pool_placement;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -2232,6 +2236,47 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// Rollback switch (`VICTORY_EVICT_REAL=0`): ignores fragmented free holes in
+/// 16 MiB texture blocks when process VRAM usage is within [`REAL_MARGIN`] (256 MiB)
+/// of DXGI budget or over it, so eviction never stalls while paging over PCIe.
+#[cfg(windows)]
+fn evict_real_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_REAL").is_none_or(|v| v != "0"))
+}
+
+/// Rollback switch (`VICTORY_EVICT_SPARSE_BLOCKS=0`): when near or over budget,
+/// prioritizes evicting idle textures in the sparsest 16 MiB blocks first so whole
+/// heaps become empty and return to DXGI instead of scattering holes.
+#[cfg(windows)]
+fn evict_sparse_blocks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_SPARSE_BLOCKS").is_none_or(|v| v != "0"))
+}
+
+/// Effective DXGI VRAM usage weighed by eviction (`let_go_idle` and `slot_evict`).
+/// Within `REAL_MARGIN` (256 MiB) of budget or over it, fragmented holes are completely
+/// ignored. Under governor pressure or whenever fragmented holes exceed 384 MiB, hole
+/// credit is capped at 256 MiB so eviction keeps draining 1.5 GB fragmented heaps.
+#[cfg(any(windows, test))]
+fn effective_evict_used(
+    budget: u64,
+    used: u64,
+    free_in_blocks: u64,
+    real_guard_on: bool,
+    under_pressure: bool,
+) -> u64 {
+    if real_guard_on && budget > 0 {
+        if used >= budget.saturating_sub(REAL_MARGIN) {
+            return used;
+        }
+        if under_pressure || free_in_blocks > (384 << 20) {
+            return used.saturating_sub(free_in_blocks.min(256 << 20));
+        }
+    }
+    used.saturating_sub(free_in_blocks)
 }
 
 /// How near its budget the card's memory in use may come before
@@ -3099,8 +3144,13 @@ pub(crate) fn let_go_idle() {
         // A flush takes every copy idle that long, whatever the line says.
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
+            let used = effective_evict_used(
+                budget,
+                used,
+                crate::pool::texture_room(),
+                evict_real_on(),
+                crate::xuma_engine_bridge::is_under_pressure(),
+            ) + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
             crate::host::vram_keep_below(budget, used, line)
@@ -3590,12 +3640,25 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
 /// The addresses of the oldest of `copies` (address, last use, bytes),
 /// sorted, whose bytes first cover `need`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
-    copies.sort_by_key(|&(_, used, _)| used);
+fn oldest_covering(copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
+    let tagged: Vec<_> = copies.into_iter().map(|(at, used, bytes)| (at, used, bytes, 0)).collect();
+    evict_order_covering(tagged, need, false)
+}
+
+/// Selects eviction targets from `(at, last_used, bytes, block_held)`: when
+/// `sparse_first` is set, drains unpooled (`block_held == 0`) and sparsest
+/// partially-empty 16 MiB blocks first so complete heaps return to DXGI.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn evict_order_covering(mut copies: Vec<(usize, u64, u64, u64)>, need: u64, sparse_first: bool) -> Vec<usize> {
+    if sparse_first {
+        copies.sort_by_key(|&(_, used, _, block_held)| (block_held, used));
+    } else {
+        copies.sort_by_key(|&(_, used, ..)| used);
+    }
     let mut sum = 0u64;
     let mut out: Vec<usize> = copies
         .into_iter()
-        .take_while(|&(_, _, bytes)| {
+        .take_while(|&(_, _, bytes, _)| {
             let more = sum < need;
             sum += bytes;
             more
@@ -3667,6 +3730,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     }
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let free_in_blocks = crate::pool::texture_room();
+    let under_pressure = crate::xuma_engine_bridge::is_under_pressure();
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
@@ -3675,8 +3740,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let high = high.min(line_pct);
             let low = low.min(high.saturating_sub(6).max(40));
             let (high, low) = crate::xuma_engine_bridge::governor_evict_pcts(budget, high, low);
-            let used = used.saturating_sub(crate::pool::texture_room());
-            let cap = if over_budget { cap.max(768 << 20) } else { cap };
+            let used = effective_evict_used(budget, used, free_in_blocks, evict_real_on(), under_pressure);
+            let cap = if over_budget {
+                cap.max(768 << 20)
+            } else if under_pressure && free_in_blocks >= (512 << 20) {
+                cap.max(512 << 20)
+            } else {
+                cap
+            };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);
             SLOT_STATE[0].store(u64::from(on), Relaxed);
@@ -3690,6 +3761,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     // Not yet a frame `evict_idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
         return (0, 0);
+    };
+    let sparse_first = evict_sparse_blocks_on()
+        && (under_pressure
+            || free_in_blocks >= (256 << 20)
+            || video.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget.saturating_sub(768 << 20)));
+    let held_by_pool = if sparse_first {
+        crate::pool::block_held_snapshot()
+    } else {
+        [Vec::new(), Vec::new(), Vec::new()]
     };
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
@@ -3715,7 +3795,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         if let Some((host, _)) = made.as_ref()
             && std::sync::Arc::strong_count(host) == 1
         {
-            copies.push((at, stamp & 0xffff_ffff, host.bytes));
+            let block_held = if sparse_first {
+                match host.pool_placement {
+                    None => 0,
+                    Some(p) => held_by_pool[p.kind as usize].get(p.block).copied().unwrap_or(u64::MAX),
+                }
+            } else {
+                0
+            };
+            copies.push((at, stamp & 0xffff_ffff, host.bytes, block_held));
             raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
         }
     }
@@ -3726,7 +3814,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let sampled_min_bytes = crate::sampled::evict_min_bytes();
     let sampled_eligible: std::collections::HashSet<usize> = copies
         .iter()
-        .filter(|&&(_, _, bytes)| bytes >= sampled_min_bytes)
+        .filter(|&&(_, _, bytes, _)| bytes >= sampled_min_bytes)
         .map(|&(at, ..)| at)
         .collect();
     let (slots, kept, blocked, cold) =
@@ -3743,7 +3831,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
-    for at in oldest_covering(copies, need) {
+    for at in evict_order_covering(copies, need, sparse_first) {
         // (A slot another thread was making is not waited for, as this
         // holds the table: the texture is in use then, and stays.)
         let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
@@ -4100,6 +4188,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
+            pool_placement: None,
         }
     }
 
@@ -4127,6 +4216,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: Some(footprint),
+            pool_placement: None,
         }
     }
 
@@ -4153,6 +4243,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
+            pool_placement: None,
         }
     }
 }
@@ -4243,7 +4334,7 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
+    host_texture_as(desc, state, clear, false, None).map(|(t, _, _)| t)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -4255,7 +4346,11 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasFootprint>)> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Option<crate::alias_rt::AliasFootprint>,
+    Option<crate::pool::PoolPlacement>,
+)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -4318,8 +4413,8 @@ fn host_texture_as(
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
-            crate::pool::texture(
+        && let Some((t, placement)) = unsafe {
+            crate::pool::texture_placed(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
@@ -4329,7 +4424,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, None));
+        return Some((t, None, Some(placement)));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -4351,7 +4446,7 @@ fn host_texture_as(
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, Some(fp)));
+            return Some((t, Some(fp), None));
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
@@ -4415,7 +4510,7 @@ fn host_texture_as(
             crate::host::hot(&host.device, t);
         }
     }
-    texture.map(|t| (t, None))
+    texture.map(|t| (t, None, None))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -5395,6 +5490,55 @@ mod tests {
         assert_eq!(oldest_covering(copies.clone(), 10), vec![0x100]);
         assert_eq!(oldest_covering(copies.clone(), 0), Vec::<usize>::new());
         assert_eq!(oldest_covering(copies, 1000), vec![0x100, 0x200, 0x300, 0x400]);
+    }
+
+    #[test]
+    fn effective_evict_used_ignores_fragmented_holes_near_and_over_budget() {
+        let budget = 6_780u64 << 20;
+        let free_holes = 1_500u64 << 20;
+        // Normal pressure & small free holes (< 384 MiB): subtracts full free holes.
+        assert_eq!(
+            effective_evict_used(budget, 5_500u64 << 20, 200u64 << 20, true, false),
+            5_300u64 << 20
+        );
+        // Under pressure or > 384 MiB of fragmented holes (e.g. Rodada 2 6472 - 1586): caps hole credit at 256 MiB.
+        assert_eq!(
+            effective_evict_used(budget, 6_472u64 << 20, 1_586u64 << 20, true, true),
+            (6_472u64 - 256) << 20
+        );
+        // Within 256 MiB of budget or over budget (6881/6780): ignores fragmented holes.
+        assert_eq!(
+            effective_evict_used(budget, 6_524u64 << 20, free_holes, true, true),
+            6_524u64 << 20
+        );
+        assert_eq!(
+            effective_evict_used(budget, 6_881u64 << 20, free_holes, true, true),
+            6_881u64 << 20
+        );
+        // Rollback disabled: subtracts free holes as before.
+        assert_eq!(
+            effective_evict_used(budget, 6_881u64 << 20, free_holes, false, true),
+            5_381u64 << 20
+        );
+    }
+
+    #[test]
+    fn evict_order_covering_drains_sparsest_blocks_first_when_enabled() {
+        // (addr, last_used, bytes, block_held)
+        let copies = vec![
+            (0x100, 10, 4 << 20, 15 << 20), // oldest, but sits in a nearly-full block
+            (0x200, 50, 4 << 20, 4 << 20),  // newer, sits alone in a sparse block -> drains block first!
+            (0x300, 80, 4 << 20, 0),        // unpooled committed texture -> immediate DXGI reclaim
+            (0x400, 20, 4 << 20, 15 << 20),
+        ];
+        assert_eq!(
+            evict_order_covering(copies.clone(), 8 << 20, true),
+            vec![0x200, 0x300]
+        );
+        assert_eq!(
+            evict_order_covering(copies, 8 << 20, false),
+            vec![0x100, 0x400]
+        );
     }
 
     /// A slot's table stamp is the frame plus one in 31 bits: "seen since

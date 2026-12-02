@@ -33,7 +33,8 @@ struct Marks {
     gpu: u64,
     /// By slot: the frame (low 32 bits, at least 1) it was last marked in.
     seen: Box<[AtomicU32]>,
-    /// Fence value of the in-flight GPU->readback copy (`0` when idle).
+    /// Submission number (returned by `Host::execute_own`, tracked by `FINISHED`)
+    /// of the in-flight GPU->readback copy (`0` when idle).
     pending_fence: AtomicU64,
     /// Frame number when the in-flight readback was recorded.
     pending_frame: AtomicU64,
@@ -281,7 +282,7 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
     };
     let pending = m.pending_fence.load(Relaxed);
     if pending != 0 {
-        if !host.fence_reached(pending) {
+        if !host.submission_finished(pending) {
             return false;
         }
         m.pending_fence.store(0, Relaxed);
@@ -308,8 +309,9 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
 }
 
 /// Called right after `present_planes` submits the command list in which
-/// [`on_present`] returned `true`. If `fence == 0`, the list ran synchronously
-/// and the readback is consumed immediately.
+/// [`on_present`] returned `true`. `fence` is the submission number returned by
+/// `Host::execute_own` (0 if synchronous, in which case the readback is
+/// consumed immediately).
 pub(crate) fn sent(fence: u64, frame: u64) {
     let Some(m) = MARKS.get().and_then(|o| o.as_ref()) else {
         return;

@@ -2486,7 +2486,7 @@ impl Staging {
         if gpu.recorded.swap(submission, Relaxed) == submission {
             return false;
         }
-        crate::gpudetile::record(list, detiler, &self.buffer, &gpu.linear, &gpu.jobs);
+        crate::gpudetile::record(list, detiler, &self.buffer, self.base, &gpu.linear, &gpu.jobs);
         crate::gpudetile::STATS[0].fetch_add(1, Relaxed);
         crate::gpudetile::STATS[1].fetch_add(gpu.jobs.len() as u64, Relaxed);
         true
@@ -3094,7 +3094,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         None
     };
     let upload_bytes = gpu.as_ref().map_or(total, |g| g.raw.bytes);
-    let pooled_piece = if gpu.is_some() { None } else { crate::pool::staging(host, upload_bytes) };
+    let pooled_piece = crate::pool::staging(host, upload_bytes);
     let (piece, buffer, base, data) = match pooled_piece {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
@@ -3116,6 +3116,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         }
     };
     if let Some(gpu) = &gpu {
+        if piece.is_some() {
+            // SAFETY: pooled staging piece of at least `upload_bytes` (`>= gpu.raw.mask_at`)
+            // not yet visible to the GPU.
+            unsafe { std::ptr::write_bytes(data, 0, gpu.raw.mask_at as usize) };
+        }
         // SAFETY: a new staging buffer of `raw.bytes` (all zeros: the
         // texture reads as zeros until its first detiling, as on the PC's
         // way) that nothing else holds.

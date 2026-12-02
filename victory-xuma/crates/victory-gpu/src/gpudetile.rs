@@ -350,7 +350,14 @@ pub(crate) fn jobs(
 /// texture take it (a buffer is promoted to the copy source state by the
 /// copy itself). Leaves the list's compute root signature and pipeline
 /// set to the detiler's.
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
+pub(crate) fn record(
+    list: &ID3D12GraphicsCommandList,
+    d: &Detiler,
+    raw: &ID3D12Resource,
+    raw_base: u64,
+    linear: &ID3D12Resource,
+    jobs: &[Job],
+) {
     use crate::host::transition;
     // SAFETY: an open list; live buffers the caller keeps until the list
     // has run; the detiler's own root signature.
@@ -358,7 +365,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12
         crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&d.root);
         list.SetPipelineState(&d.pso);
-        list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress() + raw_base);
         list.SetComputeRootUnorderedAccessView(2, linear.GetGPUVirtualAddress());
         for job in jobs {
             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
@@ -555,7 +562,7 @@ mod tests {
         let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, total);
         let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
         rig.run(|list| {
-            record(list, d, &upload, &linear, &jobs);
+            record(list, d, &upload, 0, &linear, &jobs);
             // SAFETY: an open list; the buffers outlive the run. The linear
             // buffer is promoted to the copy source state by the copy.
             unsafe { list.CopyBufferRegion(&back, 0, &linear, 0, total) };

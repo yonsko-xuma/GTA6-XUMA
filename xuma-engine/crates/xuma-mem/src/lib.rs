@@ -157,14 +157,15 @@ pub fn compute_budget_limits(requested: MemoryPolicyMode, snap: &BudgetSnapshot)
         };
     }
 
-    // Reserve at least 512 MiB or 10% of adapter budget for OS / DWM / other processes.
-    let os_margin = (budget / 10).max(512 * MIB).min(budget / 3);
+    // Windows DXGI local budget already excludes WDDM/OS/DWM reserve; keep a compact
+    // 256–512 MiB host margin so 8 GiB adapters don't hit false HARD pressure at 5.6 GiB.
+    let os_margin = (budget / 20).max(256 * MIB).min(512 * MIB).min(budget / 3);
     let rt_scanout_reserve = (budget / 20).max(256 * MIB).min(os_margin);
     let effective = budget.saturating_sub(os_margin);
 
     let (soft_pct, hard_pct, release_pct, upload_cap_pct, copy_min) = match effective_mode {
-        MemoryPolicyMode::Performance => (86u64, 93u64, 78u64, 18u64, 2 * MIB),
-        MemoryPolicyMode::Balanced | _ => (80u64, 88u64, 72u64, 12u64, 1 * MIB),
+        MemoryPolicyMode::Performance => (88u64, 95u64, 83u64, 18u64, 2 * MIB),
+        MemoryPolicyMode::Balanced | _ => (84u64, 93u64, 80u64, 12u64, 1 * MIB),
     };
     let spill_thresh = match effective_mode {
         MemoryPolicyMode::Performance => {
@@ -358,20 +359,23 @@ impl MemoryController {
         }
 
         // Detect WDDM shared-RAM paging early while local VRAM is already occupied.
+        let spill_clear = self.limits.shared_spill_threshold_bytes.saturating_mul(82) / 100;
         if snap.shared_usage_bytes >= self.limits.shared_spill_threshold_bytes
             && snap.local_usage_bytes >= self.limits.release_limit_bytes
         {
             self.shared_spill_active = true;
-        } else if snap.shared_usage_bytes <= self.limits.shared_spill_threshold_bytes / 2
+        } else if snap.shared_usage_bytes <= spill_clear
             || snap.local_usage_bytes < self.limits.release_limit_bytes
         {
             self.shared_spill_active = false;
         }
 
-        // Schmitt-trigger hysteresis: trigger at hard_limit (or active spill), clear only below release_limit.
+        // Schmitt-trigger hysteresis: trigger at hard_limit (or active spill), clear below 90%
+        // of effective budget once spill clears (avoid latching HARD across initial loading spikes).
+        let hard_clear = self.limits.effective_budget_bytes.saturating_mul(90) / 100;
         if snap.local_usage_bytes >= self.limits.hard_limit_bytes || self.shared_spill_active {
             self.pressure_active = true;
-        } else if snap.local_usage_bytes <= self.limits.release_limit_bytes && !self.shared_spill_active {
+        } else if snap.local_usage_bytes <= hard_clear && !self.shared_spill_active {
             self.pressure_active = false;
         }
     }
@@ -870,7 +874,7 @@ mod tests {
         };
         let lim = compute_budget_limits(MemoryPolicyMode::Auto, &snap_8g);
         assert_eq!(lim.effective_mode, MemoryPolicyMode::Balanced);
-        assert!(lim.os_margin_bytes >= 512 * MIB);
+        assert!(lim.os_margin_bytes >= 256 * MIB);
         assert!(lim.effective_budget_bytes < snap_8g.local_budget_bytes);
         assert!(lim.soft_limit_bytes < lim.hard_limit_bytes);
         assert!(lim.release_limit_bytes < lim.soft_limit_bytes);
@@ -1005,13 +1009,20 @@ mod tests {
         assert_eq!(d_hard.rebar_cap_bytes, 0);
         assert!(!d_hard.allow_speculative_growth);
         assert!(!ctrl.allow_rebar_alloc(0, 64 * KIB));
+
+        // Dropping back below hard_clear (90% of effective) without spill restores ReBAR.
+        snap.local_usage_bytes = 5500 * MIB;
+        ctrl.update_budget(snap);
+        let d_recovered = ctrl.decision();
+        assert_eq!(d_recovered.pressure, PressureLevel::Soft);
+        assert!(d_recovered.rebar_cap_bytes > 0);
     }
 
     #[test]
     fn unified_governor_detects_shared_spill_with_schmitt_hysteresis() {
         let mut snap = BudgetSnapshot {
             local_budget_bytes: 6800 * MIB,
-            local_usage_bytes: 5200 * MIB,
+            local_usage_bytes: 5500 * MIB,
             shared_budget_bytes: 16_000 * MIB,
             shared_usage_bytes: 7200 * MIB,
             gpu_upload_supported: true,
@@ -1033,13 +1044,13 @@ mod tests {
         assert_eq!(d_spill.rebar_cap_bytes, 0);
         assert!(!d_spill.allow_speculative_growth);
 
-        // Shared usage drops slightly (still above threshold/2 = 5,200 MiB) -> stays latched due to hysteresis.
-        snap.shared_usage_bytes = 7200 * MIB;
+        // Shared usage drops slightly (still inside hysteresis band 8528..10400 MiB) -> stays latched.
+        snap.shared_usage_bytes = 9000 * MIB;
         ctrl.update_budget(snap);
         assert!(ctrl.shared_spill_active());
 
-        // Drops below threshold/2 -> clears cleanly.
-        snap.shared_usage_bytes = 4000 * MIB;
+        // Drops back to normal baseline (<= 8528 MiB) -> clears cleanly.
+        snap.shared_usage_bytes = 8200 * MIB;
         ctrl.update_budget(snap);
         assert!(!ctrl.shared_spill_active());
     }

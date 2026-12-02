@@ -77,6 +77,10 @@ pub struct PipelineId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SamplerId(pub u64);
 
+/// Non-blocking DMA upload completion ticket returned by N-in-flight async upload rings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UploadTicket(pub u64);
+
 /// Platform-neutral native window handle (e.g., Win32 `HWND` + `HINSTANCE` as opaque integers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowHandle {

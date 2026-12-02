@@ -29,7 +29,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 use xuma_hal::{
     BackendKind, BufferId, FenceId, GfxCapabilities, GfxDevice, HalError, MemoryBudgetInfo,
-    MemoryTier, ResourceKind, TransferRoute,
+    MemoryTier, ResourceKind, TransferRoute, UploadTicket,
 };
 use xuma_telemetry::{FrameTimeRecorder, FrameTimeStats};
 
@@ -104,6 +104,30 @@ impl Drop for D3D12TransferRing {
     }
 }
 
+struct D3D12AsyncSlot {
+    staging: ID3D12Resource,
+    staging_ptr: *mut u8,
+    cap: u64,
+    alloc: ID3D12CommandAllocator,
+    cl: ID3D12GraphicsCommandList,
+    fence: u64,
+}
+
+impl Drop for D3D12AsyncSlot {
+    fn drop(&mut self) {
+        unsafe { self.staging.Unmap(0, None) };
+    }
+}
+
+struct D3D12AsyncUploadRing {
+    slots: Vec<D3D12AsyncSlot>,
+    next_slot: usize,
+    fence: ID3D12Fence,
+    next_val: u64,
+}
+
+unsafe impl Send for D3D12AsyncUploadRing {}
+
 pub struct D3D12Device {
     adapter: IDXGIAdapter3,
     device: ID3D12Device,
@@ -116,6 +140,7 @@ pub struct D3D12Device {
     buffers: Mutex<HashMap<u64, ID3D12Resource>>,
     fences: Mutex<HashMap<u64, ID3D12Fence>>,
     xfer: Mutex<Option<D3D12TransferRing>>,
+    async_ring: Mutex<Option<D3D12AsyncUploadRing>>,
     event: HANDLE,
 }
 
@@ -267,6 +292,7 @@ impl D3D12Device {
             buffers: Mutex::new(HashMap::new()),
             fences: Mutex::new(HashMap::new()),
             xfer: Mutex::new(None),
+            async_ring: Mutex::new(None),
             event,
         })
     }
@@ -895,6 +921,153 @@ impl D3D12Device {
             verified_exact,
         })
     }
+
+    /// Submits a non-blocking DMA copy into `dst` using a persistent N=3 staging ring on `copy_queue`
+    /// and returns an [`UploadTicket`]. Honors `XUMA_SYNC_UPLOAD=1` to force inline wait.
+    pub fn submit_upload_async(&self, dst: BufferId, data: &[u8]) -> Result<UploadTicket, HalError> {
+        let dst_res = {
+            let map = self.buffers.lock().unwrap();
+            map.get(&dst.0)
+                .cloned()
+                .ok_or(HalError::InvalidHandle(dst.0))?
+        };
+        let len = data.len() as u64;
+        if len == 0 {
+            return Ok(UploadTicket(0));
+        }
+
+        let mut guard = self.async_ring.lock().unwrap();
+        if guard.is_none() {
+            let cap = len.max(4 << 20);
+            let fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+                .map_err(|e| HalError::Backend(format!("CreateFence(async_ring): {e}")))?;
+            let mut slots = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let staging = self.create_committed_buffer(cap, MemoryTier::HostStaging)?;
+                let mut sp: *mut c_void = std::ptr::null_mut();
+                unsafe { staging.Map(0, None, Some(&mut sp)) }
+                    .map_err(|e| HalError::Backend(format!("Map(async_ring): {e}")))?;
+                let alloc: ID3D12CommandAllocator = unsafe {
+                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+                }
+                .map_err(|e| HalError::Backend(format!("CreateCommandAllocator(async_ring): {e}")))?;
+                let cl: ID3D12GraphicsCommandList = unsafe {
+                    self.device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None)
+                }
+                .map_err(|e| HalError::Backend(format!("CreateCommandList(async_ring): {e}")))?;
+                unsafe { cl.Close() }
+                    .map_err(|e| HalError::Backend(format!("Close(async_ring): {e}")))?;
+                slots.push(D3D12AsyncSlot {
+                    staging,
+                    staging_ptr: sp.cast(),
+                    cap,
+                    alloc,
+                    cl,
+                    fence: 0,
+                });
+            }
+            *guard = Some(D3D12AsyncUploadRing {
+                slots,
+                next_slot: 0,
+                fence,
+                next_val: 0,
+            });
+        }
+
+        let ring = guard.as_mut().unwrap();
+        let idx = ring.next_slot % ring.slots.len();
+        ring.next_slot = (idx + 1) % ring.slots.len();
+
+        let prev = ring.slots[idx].fence;
+        if prev > 0 && unsafe { ring.fence.GetCompletedValue() } < prev {
+            unsafe {
+                ring.fence
+                    .SetEventOnCompletion(prev, self.event)
+                    .map_err(|e| HalError::Backend(format!("SetEventOnCompletion(slot): {e}")))?;
+                WaitForSingleObject(self.event, 5000);
+            }
+        }
+
+        if ring.slots[idx].cap < len {
+            let staging = self.create_committed_buffer(len, MemoryTier::HostStaging)?;
+            let mut sp: *mut c_void = std::ptr::null_mut();
+            unsafe { staging.Map(0, None, Some(&mut sp)) }
+                .map_err(|e| HalError::Backend(format!("Map(async_grow): {e}")))?;
+            ring.slots[idx].staging = staging;
+            ring.slots[idx].staging_ptr = sp.cast();
+            ring.slots[idx].cap = len;
+        }
+
+        ring.next_val += 1;
+        let sig_val = ring.next_val;
+        let slot = &mut ring.slots[idx];
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), slot.staging_ptr, data.len());
+            slot.alloc
+                .Reset()
+                .map_err(|e| HalError::Backend(format!("Reset(async_ring): {e}")))?;
+            slot.cl
+                .Reset(&slot.alloc, None)
+                .map_err(|e| HalError::Backend(format!("Reset list(async_ring): {e}")))?;
+            slot.cl
+                .CopyBufferRegion(&dst_res, 0, &slot.staging, 0, len);
+            slot.cl
+                .Close()
+                .map_err(|e| HalError::Backend(format!("Close list(async_ring): {e}")))?;
+            let lists = [Some(slot.cl.cast::<ID3D12CommandList>().unwrap())];
+            self.copy_queue.ExecuteCommandLists(&lists);
+            self.copy_queue
+                .Signal(&ring.fence, sig_val)
+                .map_err(|e| HalError::Backend(format!("Signal(async_ring): {e}")))?;
+        }
+        slot.fence = sig_val;
+
+        if std::env::var_os("XUMA_SYNC_UPLOAD").is_some_and(|v| v == "1")
+            && unsafe { ring.fence.GetCompletedValue() } < sig_val
+        {
+            unsafe {
+                ring.fence
+                    .SetEventOnCompletion(sig_val, self.event)
+                    .map_err(|e| HalError::Backend(format!("SetEventOnCompletion(sync): {e}")))?;
+                WaitForSingleObject(self.event, 5000);
+            }
+        }
+        Ok(UploadTicket(sig_val))
+    }
+
+    pub fn is_upload_complete(&self, ticket: UploadTicket) -> Result<bool, HalError> {
+        if ticket.0 == 0 {
+            return Ok(true);
+        }
+        let guard = self.async_ring.lock().unwrap();
+        let Some(ring) = guard.as_ref() else {
+            return Ok(true);
+        };
+        Ok(unsafe { ring.fence.GetCompletedValue() } >= ticket.0)
+    }
+
+    pub fn wait_upload(&self, ticket: UploadTicket, timeout_ms: u32) -> Result<bool, HalError> {
+        if ticket.0 == 0 {
+            return Ok(true);
+        }
+        let fence = {
+            let guard = self.async_ring.lock().unwrap();
+            let Some(ring) = guard.as_ref() else {
+                return Ok(true);
+            };
+            ring.fence.clone()
+        };
+        if unsafe { fence.GetCompletedValue() } >= ticket.0 {
+            return Ok(true);
+        }
+        unsafe {
+            fence
+                .SetEventOnCompletion(ticket.0, self.event)
+                .map_err(|e| HalError::Backend(format!("SetEventOnCompletion(wait_upload): {e}")))?;
+            Ok(WaitForSingleObject(self.event, timeout_ms) == WAIT_OBJECT_0)
+        }
+    }
 }
 
 impl GfxDevice for D3D12Device {
@@ -1178,5 +1351,32 @@ mod tests {
         assert!(sync1.verified_exact);
         assert!(ring3.verified_exact);
         assert!(ring3.dedicated_copy_queue);
+    }
+
+    #[test]
+    fn d3d12_async_upload_ring_3_in_flight_exact_readback() {
+        let dev = D3D12Device::new().expect("D3D12 device should initialize on Windows");
+        let sz = 512 * 1024u64;
+        let bufs: Vec<BufferId> = (0..3)
+            .map(|_| dev.create_buffer(sz, MemoryTier::LocalVram, ResourceKind::StructuredBuffer).unwrap())
+            .collect();
+        let payloads: Vec<Vec<u8>> = (0..3u8)
+            .map(|k| vec![0x40u8 + k; sz as usize])
+            .collect();
+
+        let t0 = dev.submit_upload_async(bufs[0], &payloads[0]).unwrap();
+        let t1 = dev.submit_upload_async(bufs[1], &payloads[1]).unwrap();
+        let t2 = dev.submit_upload_async(bufs[2], &payloads[2]).unwrap();
+        assert!(t0.0 < t1.0 && t1.0 < t2.0);
+        assert!(dev.wait_upload(t2, 5000).unwrap());
+        assert!(dev.is_upload_complete(t0).unwrap());
+        assert!(dev.is_upload_complete(t2).unwrap());
+
+        for i in 0..3 {
+            let mut rb = vec![0u8; sz as usize];
+            dev.readback_from_buffer(bufs[i], &mut rb).unwrap();
+            assert_eq!(rb, payloads[i]);
+            dev.destroy_buffer(bufs[i]).unwrap();
+        }
     }
 }

@@ -149,6 +149,7 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeadRtPolicy {
     skip_dead: bool,
+    skip_trace_only: bool,
     skip_gather_copy: bool,
 }
 
@@ -159,10 +160,13 @@ impl DeadRtPolicy {
         skip_gather_copy_env: Option<&std::ffi::OsStr>,
     ) -> Self {
         let builder_on = builder_env.is_some_and(|v| v == "1");
-        let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
+        let raw_dead = skip_dead_env.and_then(|v| v.to_str()).map(str::trim);
+        let skip_dead = !builder_on && raw_dead.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("all"));
+        let skip_trace_only = !builder_on && raw_dead.is_some_and(|v| v.eq_ignore_ascii_case("trace"));
         let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
         Self {
             skip_dead,
+            skip_trace_only,
             skip_gather_copy,
         }
     }
@@ -175,9 +179,10 @@ impl DeadRtPolicy {
                 std::env::var_os("VICTORY_RT_SKIP_DEAD").as_deref(),
                 std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
             );
-            if policy.skip_dead || policy.skip_gather_copy {
+            if policy.skip_dead || policy.skip_trace_only || policy.skip_gather_copy {
                 tracing::info!(
                     skip_dead = policy.skip_dead,
+                    skip_trace_only = policy.skip_trace_only,
                     skip_gather_copy = policy.skip_gather_copy,
                     "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
                 );
@@ -188,7 +193,7 @@ impl DeadRtPolicy {
 }
 
 fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'static str> {
-    if !policy.skip_dead && !policy.skip_gather_copy {
+    if !policy.skip_dead && !policy.skip_trace_only && !policy.skip_gather_copy {
         return None;
     }
     for shader in shaders {
@@ -196,16 +201,16 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
             continue;
         }
         match dead_rt_kind(&shader.container) {
-            Some(DeadRtKind::Skin) if policy.skip_dead => {
+            Some(DeadRtKind::Skin) if policy.skip_dead || policy.skip_trace_only => {
                 return Some("ray-tracing skinning pass without BVH, left out");
             }
             Some(DeadRtKind::Hair) if policy.skip_dead => {
                 return Some("ray-tracing hair geometry pass without BVH, left out");
             }
-            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead => {
+            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead || policy.skip_trace_only => {
                 return Some("screen-probe BVH trace pass without BVH, left out");
             }
-            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead => {
+            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead || policy.skip_trace_only => {
                 return Some("ray-tracing vbuffer pass without BVH, left out");
             }
             Some(DeadRtKind::PrimaryGatherCopy) if policy.skip_gather_copy => {
@@ -2452,6 +2457,7 @@ mod tests {
             DeadRtPolicy::from_env(None, None, None),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_trace_only: false,
                 skip_gather_copy: false,
             }
         );
@@ -2459,6 +2465,7 @@ mod tests {
             DeadRtPolicy::from_env(Some(s("0")), Some(s("0")), Some(s("0"))),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_trace_only: false,
                 skip_gather_copy: false,
             }
         );
@@ -2466,6 +2473,15 @@ mod tests {
             DeadRtPolicy::from_env(None, Some(s("1")), None),
             DeadRtPolicy {
                 skip_dead: true,
+                skip_trace_only: false,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(None, Some(s("trace")), None),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_trace_only: true,
                 skip_gather_copy: false,
             }
         );
@@ -2473,6 +2489,7 @@ mod tests {
             DeadRtPolicy::from_env(None, None, Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_trace_only: false,
                 skip_gather_copy: true,
             }
         );
@@ -2480,6 +2497,7 @@ mod tests {
             DeadRtPolicy::from_env(Some(s("0")), Some(s("1")), Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: true,
+                skip_trace_only: false,
                 skip_gather_copy: true,
             }
         );
@@ -2487,6 +2505,15 @@ mod tests {
             DeadRtPolicy::from_env(Some(s("1")), Some(s("1")), Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_trace_only: false,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(Some(s("1")), Some(s("trace")), Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_trace_only: false,
                 skip_gather_copy: false,
             }
         );
@@ -2508,14 +2535,22 @@ mod tests {
         };
         let skip_dead_only = DeadRtPolicy {
             skip_dead: true,
+            skip_trace_only: false,
+            skip_gather_copy: false,
+        };
+        let skip_trace_only = DeadRtPolicy {
+            skip_dead: false,
+            skip_trace_only: true,
             skip_gather_copy: false,
         };
         let gather_only = DeadRtPolicy {
             skip_dead: false,
+            skip_trace_only: false,
             skip_gather_copy: true,
         };
         let default_off = DeadRtPolicy {
             skip_dead: false,
+            skip_trace_only: false,
             skip_gather_copy: false,
         };
 
@@ -2567,5 +2602,61 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+
+        let bvh_probe_trace = Pending::new_with(
+            vec![shader("compute", b"CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed")],
+            None,
+            skip_trace_only,
+        );
+        assert!(bvh_probe_trace.left_out.is_some());
+
+        let vbuf_trace = Pending::new_with(
+            vec![shader("compute", b"CS_RaytraceVBuffer_ShaderBinning_WithFar")],
+            None,
+            skip_trace_only,
+        );
+        assert!(vbuf_trace.left_out.is_some());
+
+        let hair_under_trace = Pending::new_with(
+            vec![shader("compute", b"CSGenerateHairVB_c88a8f19_Wrapped")],
+            None,
+            skip_trace_only,
+        );
+        assert_eq!(hair_under_trace.left_out, None);
+
+        let skin_under_trace = Pending::new_with(
+            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            skip_trace_only,
+        );
+        assert!(skin_under_trace.left_out.is_some());
+
+        let ped_skin_under_trace = Pending::new_with(
+            vec![shader("compute", b"CS_PedStandardSkinning_3")],
+            None,
+            skip_trace_only,
+        );
+        assert_eq!(ped_skin_under_trace.left_out, None);
+
+        let voxels_under_trace = Pending::new_with(
+            vec![shader("compute", b"CS_ScreenProbes_TraceRays_Voxels")],
+            None,
+            skip_trace_only,
+        );
+        assert_eq!(voxels_under_trace.left_out, None);
+
+        let fallback_under_trace = Pending::new_with(
+            vec![shader("compute", b"CS_ScreenProbes_TraceRays_Fallback")],
+            None,
+            skip_trace_only,
+        );
+        assert_eq!(fallback_under_trace.left_out, None);
+
+        let gather_under_trace = Pending::new_with(
+            vec![shader("compute", b"CS_Primary_GatherCopy_1")],
+            None,
+            skip_trace_only,
+        );
+        assert_eq!(gather_under_trace.left_out, None);
     }
 }

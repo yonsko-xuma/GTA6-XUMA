@@ -2433,12 +2433,14 @@ mod tests {
         let items = [Late::Run(Flight {
             number: 1,
             fence: 1,
+            compute_fence: 0,
             lists: Vec::new(),
             order: Vec::new(),
             card: None,
             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
             own: None,
             texture_back_ranges: vec![(start + 256, start + 512)],
+            direct_handoff: None,
         })];
         let active = writers(&items);
         assert!(

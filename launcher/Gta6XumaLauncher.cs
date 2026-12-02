@@ -26,7 +26,7 @@ namespace Gta6XumaLauncher
 {
     public static class AppMeta
     {
-        public const string Version = "2.13.0";
+        public const string Version = "2.14.0";
         // Preencha com "seu-usuario/seu-repositorio" para conectar todos os usuarios automaticamente.
         // Tambem pode ser configurado em CONFIG -> Repositorio GitHub (salvo em gta6-xuma-launcher.ini).
         public const string DefaultUpdateRepo = "yonsko-xuma/GTA6-XUMA";
@@ -490,36 +490,137 @@ namespace Gta6XumaLauncher
             return val.Replace("\\r\\n", "\n").Replace("\\n", "\n").Replace("\\\"", "\"").Replace("\\\\", "\\");
         }
 
+        private static ReleaseInfo CheckLatestViaWeb(string repo)
+        {
+            string latestUrl = "https://github.com/" + repo + "/releases/latest";
+            string targetUrl = "";
+            var req = (HttpWebRequest)WebRequest.Create(latestUrl);
+            req.Method = "GET";
+            req.UserAgent = "GTA6-XUMA-Launcher/" + AppMeta.Version;
+            req.AllowAutoRedirect = false;
+            req.Timeout = 12000;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            {
+                int code = (int)resp.StatusCode;
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                {
+                    targetUrl = resp.Headers["Location"] ?? "";
+                }
+                else if (resp.ResponseUri != null)
+                {
+                    targetUrl = resp.ResponseUri.AbsoluteUri;
+                }
+            }
+
+            if (string.IsNullOrEmpty(targetUrl)) return null;
+            if (targetUrl.StartsWith("/", StringComparison.Ordinal))
+            {
+                targetUrl = "https://github.com" + targetUrl;
+            }
+            var tagMatch = Regex.Match(targetUrl, @"/releases/tag/([^/?#]+)", RegexOptions.IgnoreCase);
+            if (!tagMatch.Success) return null;
+
+            string tag = Uri.UnescapeDataString(tagMatch.Groups[1].Value);
+            var info = new ReleaseInfo
+            {
+                Tag = tag,
+                Version = tag.TrimStart('v', 'V'),
+                HtmlUrl = "https://github.com/" + repo + "/releases/tag/" + Uri.EscapeDataString(tag)
+            };
+            info.IsNewer = !string.IsNullOrEmpty(info.Version) && CompareVersions(info.Version, AppMeta.Version) > 0;
+
+            try
+            {
+                string assetsUrl = "https://github.com/" + repo + "/releases/expanded_assets/" + Uri.EscapeDataString(tag);
+                using (var wc = new WebClient())
+                {
+                    wc.Encoding = Encoding.UTF8;
+                    wc.Headers.Add("User-Agent", "GTA6-XUMA-Launcher/" + AppMeta.Version);
+                    string html = wc.DownloadString(assetsUrl);
+                    var matches = Regex.Matches(html, "href=\"(/[^\"<>]+/releases/download/[^\"<>]+\\.zip)\"", RegexOptions.IgnoreCase);
+                    foreach (Match m in matches)
+                    {
+                        string u = "https://github.com" + m.Groups[1].Value;
+                        info.ZipUrl = u;
+                        if (u.IndexOf("GTA6-XUMA", StringComparison.OrdinalIgnoreCase) >= 0) break;
+                    }
+                }
+            }
+            catch { }
+
+            if (string.IsNullOrEmpty(info.ZipUrl))
+            {
+                info.ZipUrl = "https://github.com/" + repo + "/releases/download/" + Uri.EscapeDataString(tag) + "/GTA6-XUMA-" + Uri.EscapeDataString(tag) + ".zip";
+            }
+
+            if (info.IsNewer)
+            {
+                try
+                {
+                    using (var wc = new WebClient())
+                    {
+                        wc.Encoding = Encoding.UTF8;
+                        wc.Headers.Add("User-Agent", "GTA6-XUMA-Launcher/" + AppMeta.Version);
+                        wc.Headers.Add("Accept", "application/vnd.github+json");
+                        string json = wc.DownloadString("https://api.github.com/repos/" + repo + "/releases/latest");
+                        info.Notes = ExtractJsonString(json, "body");
+                    }
+                }
+                catch { }
+            }
+
+            return info;
+        }
+
         public static ReleaseInfo CheckLatest(string repoSlug)
         {
             string repo = (repoSlug ?? "").Trim().Trim('/');
             if (string.IsNullOrEmpty(repo) || repo.IndexOf('/') <= 0) return null;
 
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
-            string apiUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
-            using (var wc = new WebClient())
+            try
             {
-                wc.Encoding = Encoding.UTF8;
-                wc.Headers.Add("User-Agent", "GTA6-XUMA-Launcher/" + AppMeta.Version);
-                wc.Headers.Add("Accept", "application/vnd.github+json");
-                string json = wc.DownloadString(apiUrl);
+                var webInfo = CheckLatestViaWeb(repo);
+                if (webInfo != null) return webInfo;
+            }
+            catch { }
 
-                var info = new ReleaseInfo();
-                info.Tag = ExtractJsonString(json, "tag_name");
-                info.Version = info.Tag.TrimStart('v', 'V');
-                info.HtmlUrl = ExtractJsonString(json, "html_url");
-                info.Notes = ExtractJsonString(json, "body");
-
-                var zipMatches = Regex.Matches(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.zip)\"", RegexOptions.IgnoreCase);
-                foreach (Match zm in zipMatches)
+            string apiUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
+            try
+            {
+                using (var wc = new WebClient())
                 {
-                    string u = zm.Groups[1].Value;
-                    info.ZipUrl = u;
-                    if (u.IndexOf("GTA6-XUMA", StringComparison.OrdinalIgnoreCase) >= 0) break;
-                }
+                    wc.Encoding = Encoding.UTF8;
+                    wc.Headers.Add("User-Agent", "GTA6-XUMA-Launcher/" + AppMeta.Version);
+                    wc.Headers.Add("Accept", "application/vnd.github+json");
+                    string json = wc.DownloadString(apiUrl);
 
-                info.IsNewer = !string.IsNullOrEmpty(info.Version) && CompareVersions(info.Version, AppMeta.Version) > 0;
-                return info;
+                    var info = new ReleaseInfo();
+                    info.Tag = ExtractJsonString(json, "tag_name");
+                    info.Version = info.Tag.TrimStart('v', 'V');
+                    info.HtmlUrl = ExtractJsonString(json, "html_url");
+                    info.Notes = ExtractJsonString(json, "body");
+
+                    var zipMatches = Regex.Matches(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.zip)\"", RegexOptions.IgnoreCase);
+                    foreach (Match zm in zipMatches)
+                    {
+                        string u = zm.Groups[1].Value;
+                        info.ZipUrl = u;
+                        if (u.IndexOf("GTA6-XUMA", StringComparison.OrdinalIgnoreCase) >= 0) break;
+                    }
+
+                    info.IsNewer = !string.IsNullOrEmpty(info.Version) && CompareVersions(info.Version, AppMeta.Version) > 0;
+                    return info;
+                }
+            }
+            catch (WebException ex)
+            {
+                var httpResp = ex.Response as HttpWebResponse;
+                if (httpResp != null && ((int)httpResp.StatusCode == 403 || (int)httpResp.StatusCode == 429))
+                {
+                    throw new Exception("Limite de consultas da API do GitHub atingido (HTTP 403). Tente novamente em alguns minutos.");
+                }
+                throw;
             }
         }
     }
@@ -1218,19 +1319,19 @@ namespace Gta6XumaLauncher
             {
                 Id = "series-s-720-16gb",
                 Title = "8GB VRAM + 16GB RAM · Series S 720p Quality + FG 2X (Leve)",
-                Subtitle = "720p DLSS Quality · Visual FULL (sem VRS) · EVICT 74% < ROOM 78% · 2048 Shadows",
+                Subtitle = "720p DLSS Quality · Visual FULL · Held Levels + ReBAR + Decoupled CPU/GPU",
                 Badge = "8GB / 16GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
                 SeriesXRes = "1080to1440",
-                DlssMode = "balanced",
+                DlssMode = "quality",
                 FrameGen = "2",
                 TexPassMs = "auto",
                 TexStageMs = "16",
                 TexCatchup = "1",
                 EvictPct = "74",
-                EvictLowPct = "66",
-                RoomPct = "78",
+                EvictLowPct = "64",
+                RoomPct = "80",
                 Specular = "",
                 VrsMode = "",
                 ShadowMax = "",
@@ -1268,19 +1369,19 @@ namespace Gta6XumaLauncher
             {
                 Id = "series-s-720-quality",
                 Title = "8GB VRAM + 32GB RAM · Series S 720p Quality + FG 2X",
-                Subtitle = "720p DLSS Quality · Visual FULL (sem VRS) · EVICT 74% < ROOM 80% · 2048 Shadows",
+                Subtitle = "720p DLSS Quality · Visual FULL · Held Levels + ReBAR + Decoupled CPU/GPU",
                 Badge = "8GB / 32GB",
                 ConsoleProfile = "series-s",
                 SeriesSRes = "720",
                 SeriesXRes = "1080to1440",
-                DlssMode = "balanced",
+                DlssMode = "quality",
                 FrameGen = "2",
                 TexPassMs = "auto",
                 TexStageMs = "16",
                 TexCatchup = "1",
-                EvictPct = "72",
-                EvictLowPct = "62",
-                RoomPct = "78",
+                EvictPct = "74",
+                EvictLowPct = "64",
+                RoomPct = "80",
                 Specular = "",
                 VrsMode = "",
                 ShadowMax = "",
@@ -4722,8 +4823,11 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_MENU_FG_TYPE=auto");
                 sb.AppendLine("VICTORY_MENU_FPS=1000");
                 sb.AppendLine("VICTORY_LEVELS_ON_DEMAND=0");
+                sb.AppendLine("VICTORY_LEVELS_MIN_KB=");
                 sb.AppendLine("VICTORY_ALIAS_TARGETS=");
                 sb.AppendLine("VICTORY_GPU_DETILE=1");
+                sb.AppendLine("VICTORY_POOL_SMALL=1");
+                sb.AppendLine("VICTORY_FORCE_AF16=0");
                 sb.AppendLine("VICTORY_WAVE_FOLDED=");
                 sb.AppendLine("VICTORY_BVH_MISS=1");
                 sb.AppendLine("VICTORY_NAN_SCRUB=1");
@@ -4736,26 +4840,45 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_SLOT_EVICT_LOW_PERCENT=" + p.EvictLowPct);
                 sb.AppendLine("VICTORY_SAMPLED_EVICT=auto");
                 sb.AppendLine("VICTORY_RESIDENCY_HIGH=");
+                sb.AppendLine("VICTORY_RESIDENT_LATER=1");
                 sb.AppendLine("VICTORY_ALLOCATOR_TRIM=1");
-                sb.AppendLine("VICTORY_CARD_BUFFERS_MB=" + (p.Id == "series-s-720-12g-16g" ? "3584" : ((p.Id == "series-s-720-quality" || p.Id == "series-s-720-16gb") ? "1536" : "")));
+                sb.AppendLine("VICTORY_CARD_BUFFERS_MB=" + (p.Id == "series-s-720-12g-16g" ? "3584" : ((p.Id == "series-s-720-quality" || p.Id == "series-s-720-16gb") ? "768" : "")));
                 sb.AppendLine("VICTORY_TEXTURE_ROOM_PERCENT=" + p.RoomPct);
                 sb.AppendLine("VICTORY_TEXTURE_NO_WAIT=1");
                 sb.AppendLine("VICTORY_STREAMLINE_PRESENT=1");
                 sb.AppendLine("VICTORY_AMBIENT=0.8");
                 sb.AppendLine("VICTORY_AMBIENT_SPECULAR=");
-                sb.AppendLine("VICTORY_AMBIENT_AIR=1.2");
+                sb.AppendLine("VICTORY_AMBIENT_AIR=1");
+                sb.AppendLine("VICTORY_AMBIENT_ONCE=1");
+                sb.AppendLine("VICTORY_AMBIENT_CHROMA_SCRUB=1");
                 sb.AppendLine("VICTORY_VRS=" + (p.VrsMode ?? ""));
                 sb.AppendLine("VICTORY_MOTION_BLUR=");
                 sb.AppendLine("VICTORY_SHADOW_MAX=" + (p.ShadowMax ?? ""));
                 sb.AppendLine("VICTORY_SMALL_CULL=" + (p.SmallCull ?? ""));
                 sb.AppendLine("VICTORY_LOD_SCALE=" + (p.LodScale ?? ""));
+                sb.AppendLine("VICTORY_VEHICLE_LOD_BIAS=");
                 sb.AppendLine("VICTORY_NARROW_BARRIERS=");
                 sb.AppendLine("VICTORY_QUIET_WAITS=" + (p.QuietWaits ?? ""));
                 sb.AppendLine("VICTORY_EARLY_DEPTH=1");
                 sb.AppendLine("VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298");
                 sb.AppendLine("VICTORY_WATER_LIGHT=");
                 sb.AppendLine("VICTORY_BVH_BUILDER=");
+                sb.AppendLine("VICTORY_RT_SKIP_DEAD=trace");
+                sb.AppendLine("VICTORY_RT_SKIP_GATHER_COPY=");
+                sb.AppendLine("VICTORY_BVH_NO_HIT=");
                 sb.AppendLine("VICTORY_RELAY=2");
+                sb.AppendLine("VICTORY_RELAY_COPY=1");
+                sb.AppendLine("VICTORY_LATE_WAIT_LISTS=384");
+                sb.AppendLine("VICTORY_SUBMIT_FRAMES=2");
+                sb.AppendLine("VICTORY_SUBMIT_DEPTH=96");
+                sb.AppendLine("VICTORY_SWEEP_AHEAD=1");
+                sb.AppendLine("VICTORY_ASYNC_QUEUE=plan");
+                sb.AppendLine("VICTORY_SUBMIT_SPLIT=1");
+                sb.AppendLine("VICTORY_OFF_LINE=1");
+                sb.AppendLine("VICTORY_ASK_FIRST=1");
+                sb.AppendLine("VICTORY_HEAP_SYNC_FIRST=1");
+                sb.AppendLine("VICTORY_LARGE_TEXTURE_FIRST=1");
+                sb.AppendLine("VICTORY_GPU_PROFILE=");
                 sb.AppendLine("VICTORY_CARD_STEPS=2");
                 sb.AppendLine("VICTORY_INDIRECT_BATCH=2");
                 sb.AppendLine("VICTORY_SHADER_OPT=");
@@ -4763,6 +4886,7 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_WINDOW_TAILS=1");
                 sb.AppendLine("VICTORY_INPLACE=");
                 sb.AppendLine("VICTORY_CARD_BUFFERS_MIN_KB=64");
+                sb.AppendLine("VICTORY_CARD_CPU_HEAP=1");
                 sb.AppendLine("VICTORY_PASSES_HOT=1");
                 sb.AppendLine("VICTORY_STORE_BESIDE=1");
                 sb.AppendLine("VICTORY_GUARD_HOT=50");
@@ -4775,7 +4899,7 @@ namespace Gta6XumaLauncher
                 sb.AppendLine("VICTORY_PIPELINE_WAIT_MS=120");
                 sb.AppendLine("VICTORY_WC_BAR=1");
                 sb.AppendLine("VICTORY_SOFT_VIEWS=copies");
-                sb.AppendLine("VICTORY_PORT_CONSTANTS=");
+                sb.AppendLine("VICTORY_PORT_CONSTANTS=0");
                 sb.AppendLine("VICTORY_CONTROLS=" + LauncherConfig.NormalizeChoice(_cfg.ControlsMode));
                 sb.AppendLine("VICTORY_PROMPTS=" + LauncherConfig.NormalizeChoice(_cfg.PromptsLayout));
                 sb.AppendLine("VICTORY_LOCALE=" + LocaleHelper.NormalizeLocale(_cfg.GameLocale));
@@ -4924,17 +5048,55 @@ namespace Gta6XumaLauncher
                         { "VICTORY_WC_NO_BACK_MIN_KB", "1024" },
                         { "VICTORY_WC_BAR", "1" },
                         { "VICTORY_SOFT_VIEWS", "copies" },
+                        { "VICTORY_NAN_SCRUB", "1" },
+                        { "VICTORY_POOL_SMALL", "1" },
+                        { "VICTORY_AMBIENT_AIR", "1" },
+                        { "VICTORY_AMBIENT_ONCE", "1" },
+                        { "VICTORY_AMBIENT_CHROMA_SCRUB", "1" },
                         { "VICTORY_CARD_BUFFERS_MB", "768" },
                         { "VICTORY_CARD_BUFFERS_MIN_KB", "64" },
-                        { "VICTORY_MENU_DLSS", "balanced" },
-                        { "VICTORY_SLOT_EVICT_PERCENT", "78" },
-                        { "VICTORY_SLOT_EVICT_LOW_PERCENT", "70" },
-                        { "VICTORY_TEXTURE_ROOM_PERCENT", "84" },
+                        { "VICTORY_CARD_CPU_HEAP", "1" },
+                        { "VICTORY_LEVELS_ON_DEMAND", "0" },
+                        { "VICTORY_LEVELS_MIN_KB", "" },
+                        { "VICTORY_RESIDENCY_HIGH", "" },
+                        { "VICTORY_RESIDENT_LATER", "1" },
+                        { "VICTORY_LATE_WAIT_LISTS", "384" },
+                        { "VICTORY_SUBMIT_FRAMES", "2" },
+                        { "VICTORY_SUBMIT_DEPTH", "96" },
+                        { "VICTORY_SWEEP_AHEAD", "1" },
+                        { "VICTORY_MENU_DLSS", "quality" },
+                        { "VICTORY_SLOT_EVICT_PERCENT", "74" },
+                        { "VICTORY_SLOT_EVICT_LOW_PERCENT", "64" },
+                        { "VICTORY_TEXTURE_ROOM_PERCENT", "80" },
                         { "VICTORY_PASSES_HOT", "1" },
                         { "VICTORY_MAX_TEX_DIM", "2048" },
-                        { "VICTORY_FORCE_AF16", "1" },
+                        { "VICTORY_FORCE_AF16", "0" },
+                        { "VICTORY_RELAY_COPY", "1" },
+                        { "VICTORY_ASYNC_QUEUE", "plan" },
+                        { "VICTORY_NARROW_BARRIERS", "" },
                         { "VICTORY_QUIET_WAITS", "" },
+                        { "VICTORY_SHADER_OPT", "" },
+                        { "VICTORY_SUBMIT_SPLIT", "1" },
+                        { "VICTORY_OFF_LINE", "1" },
+                        { "VICTORY_ASK_FIRST", "1" },
+                        { "VICTORY_HEAP_SYNC_FIRST", "1" },
+                        { "VICTORY_LARGE_TEXTURE_FIRST", "1" },
+                        { "VICTORY_GPU_PROFILE", "" },
+                        { "VICTORY_WATER_LIGHT", "" },
+                        { "VICTORY_RT_SKIP_DEAD", "trace" },
+                        { "VICTORY_RT_SKIP_GATHER_COPY", "" },
+                        { "VICTORY_BVH_NO_HIT", "" },
+                        { "VICTORY_PORT_CONSTANTS", "0" },
                     };
+                    if (string.Equals(PresetSpec.ById(_cfg.PresetId).ConsoleProfile, "series-s", StringComparison.OrdinalIgnoreCase))
+                    {
+                        enforced["VICTORY_MENU_DLSS"] = "quality";
+                        enforced["VICTORY_VRS"] = "";
+                        enforced["VICTORY_SHADOW_MAX"] = "";
+                        enforced["VICTORY_SMALL_CULL"] = "";
+                        enforced["VICTORY_LOD_SCALE"] = "";
+                        enforced["VICTORY_VEHICLE_LOD_BIAS"] = "";
+                    }
                     var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     for (int i = 0; i < lines.Count; i++)
                     {
@@ -4960,7 +5122,7 @@ namespace Gta6XumaLauncher
                 if (!setPrompts) lines.Add("VICTORY_PROMPTS=" + promptsVal);
                 if (!setLocale) lines.Add("VICTORY_LOCALE=" + localeVal);
                 if (!setSampledEvict) lines.Add("VICTORY_SAMPLED_EVICT=auto");
-                if (!setCardBuf) lines.Add("VICTORY_CARD_BUFFERS_MIN_KB=512");
+                if (!setCardBuf) lines.Add("VICTORY_CARD_BUFFERS_MIN_KB=64");
                 if (!setCommitFloor) lines.Add("VICTORY_COMMIT_FLOOR_MB=2048");
                 if (!setPipeWait) lines.Add("VICTORY_PIPELINE_WAIT_MS=120");
                 File.WriteAllLines(LauncherConfig.VictorySettingsPath, lines, Encoding.UTF8);

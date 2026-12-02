@@ -176,6 +176,12 @@ pub(crate) struct IndexView {
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+
+fn compute_srv_only_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_SRV_ONLY").is_none_or(|v| v != "0"))
+}
 
 thread_local! {
     /// While a draw is prepared (`State::bind`, then its targets' states):
@@ -7554,6 +7560,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             let state = if tested != 0 && tested == *resource {
                 TESTED_DEPTH.set((tested, true));
                 DEPTH_READ | SHADER_RESOURCE
+            } else if compute_srv_only_on() && list.is_title_compute() {
+                NON_PIXEL_SHADER_RESOURCE
             } else {
                 SHADER_RESOURCE
             };
