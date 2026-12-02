@@ -234,6 +234,86 @@ impl RayTracingBenchmarkEntry {
     }
 }
 
+/// Phase F5 unified 11-metric CPU/GPU/Memory/Transfer pipeline snapshot for A/B validation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PipelineMetricsSnapshot {
+    pub backend: String,
+    pub mode: String,
+    pub cpu_util_pct: f64,
+    pub gpu_util_pct: f64,
+    pub gpu_busy_ms: f64,
+    pub gpu_idle_ms: f64,
+    pub cpu_wait_ms: f64,
+    pub gpu_queue_starvation_ms: f64,
+    pub copy_engine_util_pct: f64,
+    pub vram_used_mb: u64,
+    pub vram_budget_mb: u64,
+    pub ram_staging_mb: u64,
+    pub frame_avg_ms: f64,
+    pub frame_p95_ms: f64,
+    pub frame_p99_ms: f64,
+    pub one_pct_low_fps: f64,
+    pub transfer_avg_ms: f64,
+    pub in_flight_frames: u32,
+    pub l3_cache_hit_pct: f64,
+}
+
+impl PipelineMetricsSnapshot {
+    pub fn to_csv_header() -> &'static str {
+        "backend,mode,cpu_util_pct,gpu_util_pct,gpu_busy_ms,gpu_idle_ms,cpu_wait_ms,gpu_queue_starvation_ms,copy_engine_util_pct,vram_used_mb,vram_budget_mb,ram_staging_mb,frame_avg_ms,frame_p95_ms,frame_p99_ms,one_pct_low_fps,transfer_avg_ms,in_flight_frames,l3_cache_hit_pct"
+    }
+
+    pub fn to_csv_row(&self) -> String {
+        format!(
+            "{},{},{:.1},{:.1},{:.3},{:.3},{:.3},{:.3},{:.1},{},{},{},{:.3},{:.3},{:.3},{:.2},{:.3},{},{:.1}",
+            self.backend,
+            self.mode,
+            self.cpu_util_pct,
+            self.gpu_util_pct,
+            self.gpu_busy_ms,
+            self.gpu_idle_ms,
+            self.cpu_wait_ms,
+            self.gpu_queue_starvation_ms,
+            self.copy_engine_util_pct,
+            self.vram_used_mb,
+            self.vram_budget_mb,
+            self.ram_staging_mb,
+            self.frame_avg_ms,
+            self.frame_p95_ms,
+            self.frame_p99_ms,
+            self.one_pct_low_fps,
+            self.transfer_avg_ms,
+            self.in_flight_frames,
+            self.l3_cache_hit_pct,
+        )
+    }
+
+    pub fn format_summary_line(&self) -> String {
+        format!(
+            "[XUMA-PIPE] backend={} mode={} ring={} cpu={:.1}% gpu={:.1}% (busy={:.3}ms idle={:.3}ms starve={:.3}ms) cpu_wait={:.3}ms copy_eng={:.1}% vram={}/{}MB ram_stage={}MB frame={:.3}ms (p95={:.3} p99={:.3} 1%low={:.1}) xfer={:.3}ms l3_hit={:.1}%",
+            self.backend,
+            self.mode,
+            self.in_flight_frames,
+            self.cpu_util_pct,
+            self.gpu_util_pct,
+            self.gpu_busy_ms,
+            self.gpu_idle_ms,
+            self.gpu_queue_starvation_ms,
+            self.cpu_wait_ms,
+            self.copy_engine_util_pct,
+            self.vram_used_mb,
+            self.vram_budget_mb,
+            self.ram_staging_mb,
+            self.frame_avg_ms,
+            self.frame_p95_ms,
+            self.frame_p99_ms,
+            self.one_pct_low_fps,
+            self.transfer_avg_ms,
+            self.l3_cache_hit_pct,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +347,37 @@ mod tests {
         let line = snap.format_log_line();
         assert!(line.starts_with("[XUMA-UMA] "));
         assert!(line.contains("vram=6100/6800MB"));
+    }
+
+    #[test]
+    fn pipeline_metrics_snapshot_formats_csv_and_summary() {
+        let p = PipelineMetricsSnapshot {
+            backend: "Vulkan".into(),
+            mode: "Async3Queue-Ring3".into(),
+            cpu_util_pct: 42.5,
+            gpu_util_pct: 94.0,
+            gpu_busy_ms: 0.410,
+            gpu_idle_ms: 0.025,
+            cpu_wait_ms: 0.012,
+            gpu_queue_starvation_ms: 0.008,
+            copy_engine_util_pct: 18.2,
+            vram_used_mb: 5800,
+            vram_budget_mb: 7181,
+            ram_staging_mb: 12,
+            frame_avg_ms: 0.435,
+            frame_p95_ms: 0.520,
+            frame_p99_ms: 0.610,
+            one_pct_low_fps: 1639.3,
+            transfer_avg_ms: 0.048,
+            in_flight_frames: 3,
+            l3_cache_hit_pct: 100.0,
+        };
+        assert_eq!(PipelineMetricsSnapshot::to_csv_header().split(',').count(), 19);
+        let row = p.to_csv_row();
+        assert_eq!(row.split(',').count(), 19);
+        let line = p.format_summary_line();
+        assert!(line.starts_with("[XUMA-PIPE] "));
+        assert!(line.contains("ring=3"));
+        assert!(line.contains("l3_hit=100.0%"));
     }
 }

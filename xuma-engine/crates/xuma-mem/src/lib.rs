@@ -20,6 +20,7 @@ use xuma_hal::{MemoryTier, ResourceKind, ResourceTier, TransferRoute};
 pub const KIB: u64 = 1 << 10;
 pub const MIB: u64 = 1 << 20;
 pub const GIB: u64 = 1 << 30;
+pub const DIRTY_COALESCE_ALIGN_BYTES: u64 = 64;
 
 /// Operating policy mode for XUMA Memory Intelligence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -589,6 +590,68 @@ impl MemoryController {
             rec.placement = placement;
         }
     }
+
+    pub fn gpu_upload_used_bytes(&self) -> u64 {
+        self.gpu_upload_used_bytes
+    }
+
+    pub fn reserve_gpu_upload_bytes(&mut self, bytes: u64) -> bool {
+        if self.pressure_active {
+            return false;
+        }
+        let next = self.gpu_upload_used_bytes.saturating_add(bytes);
+        if next > self.limits.gpu_upload_cap_bytes {
+            return false;
+        }
+        self.gpu_upload_used_bytes = next;
+        true
+    }
+
+    pub fn release_gpu_upload_bytes(&mut self, bytes: u64) {
+        self.gpu_upload_used_bytes = self.gpu_upload_used_bytes.saturating_sub(bytes);
+    }
+
+    /// Plans a coalesced 64-byte-aligned upload and routes it between ReBAR `GPU_UPLOAD`,
+    /// `AsyncCopyQueue`, and `ConventionalDirect` while enforcing the 12% ReBAR cap.
+    pub fn plan_coalesced_upload(
+        &mut self,
+        id: u64,
+        tracker: &mut DirtyRangeTracker,
+        full_buffer_bytes: u64,
+    ) -> CoalescedUploadPlan {
+        let ranges = tracker.drain_aligned_merged(DIRTY_COALESCE_ALIGN_BYTES, full_buffer_bytes);
+        let total_upload_bytes: u64 = ranges.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
+        let bytes_saved = full_buffer_bytes.saturating_sub(total_upload_bytes);
+        self.transfers_avoided_bytes = self.transfers_avoided_bytes.saturating_add(bytes_saved);
+        let route = self.route_transfer(id, total_upload_bytes);
+        let rebar_capped_fallback = self.records.get(&id).is_some_and(|rec| {
+            self.snapshot.gpu_upload_supported
+                && rec.kind.gpu_upload_eligible()
+                && !rec.gpu_written
+                && rec.tier == ResourceTier::Dynamic
+                && total_upload_bytes <= 16 * MIB
+                && route != TransferRoute::GpuUploadHeap
+        });
+        CoalescedUploadPlan {
+            route,
+            ranges,
+            total_upload_bytes,
+            full_buffer_bytes,
+            bytes_saved,
+            rebar_capped_fallback,
+        }
+    }
+}
+
+/// Coalesced upload plan combining merged 64 B dirty intervals with a transfer route verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoalescedUploadPlan {
+    pub route: TransferRoute,
+    pub ranges: Vec<(u64, u64)>,
+    pub total_upload_bytes: u64,
+    pub full_buffer_bytes: u64,
+    pub bytes_saved: u64,
+    pub rebar_capped_fallback: bool,
 }
 
 /// Coalesces overlapping or adjacent dirty byte ranges `[start, end)` to eliminate redundant uploads.
@@ -630,6 +693,20 @@ impl DirtyRangeTracker {
             merged.push((start, end));
         }
         merged
+    }
+
+    /// Aligns each `[start, end)` interval to `align_bytes` boundaries (clamped to `clamp_max`),
+    /// sorts, and merges overlapping or nearby intervals within `coalesce_gap_bytes`.
+    pub fn drain_aligned_merged(&mut self, align_bytes: u64, clamp_max: u64) -> Vec<(u64, u64)> {
+        let align = align_bytes.max(1);
+        for (start, end) in &mut self.ranges {
+            let aligned_start = (*start / align) * align;
+            let aligned_end = end.saturating_add(align - 1) / align * align;
+            *start = aligned_start.min(clamp_max);
+            *end = aligned_end.min(clamp_max);
+        }
+        self.ranges.retain(|(s, e)| s < e);
+        self.drain_merged()
     }
 }
 
@@ -983,5 +1060,59 @@ mod tests {
         assert_eq!(d.texture_room_bytes, snap.local_budget_bytes);
         assert!(d.allow_speculative_growth);
         assert!(!d.shared_spill_active);
+    }
+
+    #[test]
+    fn coalesced_upload_plan_aligns_64b_routes_rebar_and_enforces_12pct_cap() {
+        let snap = BudgetSnapshot {
+            local_budget_bytes: 6800 * MIB,
+            local_usage_bytes: 2500 * MIB,
+            shared_budget_bytes: 16_000 * MIB,
+            shared_usage_bytes: 256 * MIB,
+            gpu_upload_supported: true,
+            async_copy_supported: true,
+            ..Default::default()
+        };
+        let mut ctrl = MemoryController::new(MemoryPolicyMode::Balanced, snap);
+        let buf_bytes = 4 * MIB;
+        ctrl.register_resource(1, ResourceKind::StructuredBuffer, buf_bytes);
+        ctrl.register_resource(2, ResourceKind::StructuredBuffer, buf_bytes);
+        ctrl.record_access(1, false, 1);
+        ctrl.record_access(2, true, 1);
+        for _ in 0..3 {
+            ctrl.record_cpu_write(1, 4096);
+            ctrl.record_cpu_write(2, 4096);
+        }
+
+        let mut tracker = DirtyRangeTracker::new(DIRTY_COALESCE_ALIGN_BYTES);
+        tracker.mark_dirty(10, 20);
+        tracker.mark_dirty(90, 30); // gap = 90 - 64 = 26 <= 64 -> merges with [0, 64) into [0, 128)
+        tracker.mark_dirty(1024 * KIB + 3, 2500);
+        let plan = ctrl.plan_coalesced_upload(1, &mut tracker, buf_bytes);
+        assert_eq!(plan.route, TransferRoute::GpuUploadHeap);
+        assert!(!plan.rebar_capped_fallback);
+        assert_eq!(plan.ranges.len(), 2);
+        assert_eq!(plan.ranges[0], (0, 128));
+        assert!(plan.total_upload_bytes < 4 * KIB);
+        assert!(plan.bytes_saved > 4 * MIB - 4 * KIB);
+
+        // Saturate 12% ReBAR cap -> Dynamic !gpu_written buffer must fall back cleanly.
+        let cap = ctrl.limits().gpu_upload_cap_bytes;
+        assert!(ctrl.reserve_gpu_upload_bytes(cap));
+        assert!(!ctrl.reserve_gpu_upload_bytes(64));
+        let mut tracker2 = DirtyRangeTracker::new(DIRTY_COALESCE_ALIGN_BYTES);
+        tracker2.mark_dirty(512 * KIB, 2 * MIB);
+        let plan_capped = ctrl.plan_coalesced_upload(1, &mut tracker2, buf_bytes);
+        assert_ne!(plan_capped.route, TransferRoute::GpuUploadHeap);
+        assert!(plan_capped.rebar_capped_fallback);
+        assert_eq!(plan_capped.route, TransferRoute::AsyncCopyQueue);
+        ctrl.release_gpu_upload_bytes(cap);
+
+        // GPU-written buffer never uses ReBAR even when ReBAR budget is free.
+        let mut tracker3 = DirtyRangeTracker::new(DIRTY_COALESCE_ALIGN_BYTES);
+        tracker3.mark_dirty(0, 4096);
+        let plan_gpu_written = ctrl.plan_coalesced_upload(2, &mut tracker3, buf_bytes);
+        assert_ne!(plan_gpu_written.route, TransferRoute::GpuUploadHeap);
+        assert!(!plan_gpu_written.rebar_capped_fallback);
     }
 }

@@ -46,6 +46,41 @@ pub struct TransferBenchResult {
     pub frame_stats: FrameTimeStats,
 }
 
+/// Phase F3 A/B transfer benchmark report comparing full-buffer copies vs
+/// 64-byte coalesced dirty ranges over `AsyncCopyQueue` and `GpuUploadHeap` (ReBAR).
+#[derive(Clone, Debug)]
+pub struct CoalescedBenchReport {
+    pub backend: BackendKind,
+    pub route: TransferRoute,
+    pub full_buffer_bytes: u64,
+    pub dirty_bytes_uploaded: u64,
+    pub region_count: usize,
+    pub avg_cpu_submit_ms: f64,
+    pub avg_total_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub pcie_bytes_saved_pct: f64,
+    pub verified_exact: bool,
+}
+
+/// Phase 2 CPU/GPU Decoupling N-in-flight multi-frame ring transfer benchmark report.
+#[derive(Clone, Debug)]
+pub struct DecoupledRingBenchReport {
+    pub backend: BackendKind,
+    pub in_flight_slots: usize,
+    pub frames: usize,
+    pub payload_bytes: u64,
+    pub avg_cpu_submit_ms: f64,
+    pub avg_cpu_wait_ms: f64,
+    pub avg_frame_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub one_pct_low_fps: f64,
+    pub throughput_gb_s: f64,
+    pub dedicated_copy_queue: bool,
+    pub verified_exact: bool,
+}
+
 struct D3D12TransferRing {
     staging: ID3D12Resource,
     staging_ptr: *mut u8,
@@ -73,6 +108,7 @@ pub struct D3D12Device {
     adapter: IDXGIAdapter3,
     device: ID3D12Device,
     direct_queue: ID3D12CommandQueue,
+    compute_queue: ID3D12CommandQueue,
     copy_queue: ID3D12CommandQueue,
     caps: GfxCapabilities,
     adapter_name: String,
@@ -157,6 +193,15 @@ impl D3D12Device {
         let direct_queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&direct_desc) }
             .map_err(|e| HalError::Backend(format!("CreateCommandQueue(DIRECT): {e}")))?;
 
+        let compute_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        let compute_queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&compute_desc) }
+            .map_err(|e| HalError::Backend(format!("CreateCommandQueue(COMPUTE): {e}")))?;
+
         let copy_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
@@ -214,6 +259,7 @@ impl D3D12Device {
             adapter,
             device,
             direct_queue,
+            compute_queue,
             copy_queue,
             caps,
             adapter_name,
@@ -227,6 +273,11 @@ impl D3D12Device {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    pub fn has_async_compute_queue(&self) -> bool {
+        let _ = &self.compute_queue;
+        true
     }
 
     fn create_committed_buffer(
@@ -422,6 +473,426 @@ impl D3D12Device {
             avg_total_ms: avg_tot,
             throughput_gb_s,
             frame_stats: recorder.compute_stats(),
+        })
+    }
+
+    /// Runs a live D3D12 A/B transfer benchmark over only the provided coalesced dirty byte ranges.
+    /// For `TransferRoute::GpuUploadHeap` (`D3D12_HEAP_TYPE_GPU_UPLOAD`), writes directly to mapped VRAM
+    /// without staging or `ExecuteCommandLists`; for `AsyncCopyQueue` / `ConventionalDirect`, packs only
+    /// dirty ranges into `UPLOAD` staging and batches `CopyBufferRegion` calls. Verifies readback.
+    pub fn bench_coalesced_transfer(
+        &self,
+        iterations: usize,
+        buffer_bytes: u64,
+        dirty_ranges: &[(u64, u64)],
+        route: TransferRoute,
+    ) -> Result<CoalescedBenchReport, HalError> {
+        let iterations = iterations.max(4);
+        let ranges: Vec<(u64, u64)> = dirty_ranges
+            .iter()
+            .copied()
+            .filter_map(|(s, e)| {
+                let cs = s.min(buffer_bytes);
+                let ce = e.min(buffer_bytes);
+                (cs < ce).then_some((cs, ce))
+            })
+            .collect();
+        if ranges.is_empty() {
+            return Err(HalError::Backend(
+                "dirty_ranges must contain at least one non-empty range".to_string(),
+            ));
+        }
+
+        let dirty_bytes: u64 = ranges.iter().map(|(s, e)| e - s).sum();
+        let host_payload: Vec<u8> = (0..buffer_bytes as usize)
+            .map(|i| ((i.wrapping_mul(31)) ^ 0xA5) as u8)
+            .collect();
+
+        let (dst, staging_opt, list_type, queue) = match route {
+            TransferRoute::GpuUploadHeap => (
+                self.create_committed_buffer(buffer_bytes, MemoryTier::UploadReBar)?,
+                None,
+                D3D12_COMMAND_LIST_TYPE_COPY,
+                &self.copy_queue,
+            ),
+            TransferRoute::AsyncCopyQueue => (
+                self.create_committed_buffer(buffer_bytes, MemoryTier::LocalVram)?,
+                Some(self.create_committed_buffer(dirty_bytes.max(256), MemoryTier::HostStaging)?),
+                D3D12_COMMAND_LIST_TYPE_COPY,
+                &self.copy_queue,
+            ),
+            TransferRoute::ConventionalDirect => (
+                self.create_committed_buffer(buffer_bytes, MemoryTier::LocalVram)?,
+                Some(self.create_committed_buffer(dirty_bytes.max(256), MemoryTier::HostStaging)?),
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &self.direct_queue,
+            ),
+        };
+
+        let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
+        let mapped_res = staging_opt.as_ref().unwrap_or(&dst);
+        unsafe { mapped_res.Map(0, None, Some(&mut mapped_ptr)) }
+            .map_err(|e| HalError::Backend(format!("Map(coalesced): {e}")))?;
+
+        let allocator: ID3D12CommandAllocator =
+            unsafe { self.device.CreateCommandAllocator(list_type) }
+                .map_err(|e| HalError::Backend(format!("CreateCommandAllocator(coalesced): {e}")))?;
+        let list: ID3D12GraphicsCommandList =
+            unsafe { self.device.CreateCommandList(0, list_type, &allocator, None) }
+                .map_err(|e| HalError::Backend(format!("CreateCommandList(coalesced): {e}")))?;
+        unsafe { list.Close() }.map_err(|e| HalError::Backend(format!("Close(coalesced): {e}")))?;
+
+        let fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .map_err(|e| HalError::Backend(format!("CreateFence(coalesced): {e}")))?;
+
+        let mut recorder = FrameTimeRecorder::new(iterations);
+        let mut total_cpu_ms = 0.0f64;
+        let mut total_ms = 0.0f64;
+        let mut next_val = 0u64;
+
+        for i in 0..(iterations + 2) {
+            let t0 = Instant::now();
+            if route == TransferRoute::GpuUploadHeap {
+                let dst_base = mapped_ptr.cast::<u8>();
+                for &(s, e) in &ranges {
+                    let len = (e - s) as usize;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            host_payload.as_ptr().add(s as usize),
+                            dst_base.add(s as usize),
+                            len,
+                        );
+                    }
+                }
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                if i >= 2 {
+                    total_cpu_ms += elapsed;
+                    total_ms += elapsed;
+                    recorder.push_ms(elapsed);
+                }
+                continue;
+            }
+
+            let src_res = staging_opt.as_ref().unwrap();
+            let src_base = mapped_ptr.cast::<u8>();
+            let mut cursor = 0usize;
+            for &(s, e) in &ranges {
+                let len = (e - s) as usize;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        host_payload.as_ptr().add(s as usize),
+                        src_base.add(cursor),
+                        len,
+                    );
+                }
+                cursor += len;
+            }
+
+            next_val += 1;
+            let val = next_val;
+            unsafe {
+                allocator
+                    .Reset()
+                    .map_err(|e| HalError::Backend(format!("Reset allocator: {e}")))?;
+                list.Reset(&allocator, None)
+                    .map_err(|e| HalError::Backend(format!("Reset list: {e}")))?;
+                let mut pack_off = 0u64;
+                for &(s, e) in &ranges {
+                    let len = e - s;
+                    list.CopyBufferRegion(&dst, s, src_res, pack_off, len);
+                    pack_off += len;
+                }
+                list.Close()
+                    .map_err(|e| HalError::Backend(format!("Close list: {e}")))?;
+                let cmd_lists = [Some(list.cast::<ID3D12CommandList>().unwrap())];
+                queue.ExecuteCommandLists(&cmd_lists);
+                queue
+                    .Signal(&fence, val)
+                    .map_err(|e| HalError::Backend(format!("Signal: {e}")))?;
+            }
+            let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if unsafe { fence.GetCompletedValue() } < val {
+                unsafe {
+                    fence
+                        .SetEventOnCompletion(val, self.event)
+                        .map_err(|e| HalError::Backend(format!("SetEventOnCompletion: {e}")))?;
+                    WaitForSingleObject(self.event, 5000);
+                }
+            }
+            let iter_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if i >= 2 {
+                total_cpu_ms += cpu_ms;
+                total_ms += iter_ms;
+                recorder.push_ms(iter_ms);
+            }
+        }
+
+        unsafe { mapped_res.Unmap(0, None) };
+
+        let mut verified_exact = false;
+        if let Ok(rb) = self.create_committed_buffer(buffer_bytes, MemoryTier::HostReadback) {
+            next_val += 1;
+            let val = next_val;
+            unsafe {
+                if allocator.Reset().is_ok() && list.Reset(&allocator, None).is_ok() {
+                    list.CopyBufferRegion(&rb, 0, &dst, 0, buffer_bytes);
+                    if list.Close().is_ok() {
+                        let cmd_lists = [Some(list.cast::<ID3D12CommandList>().unwrap())];
+                        queue.ExecuteCommandLists(&cmd_lists);
+                        if queue.Signal(&fence, val).is_ok() {
+                            if fence.GetCompletedValue() < val
+                                && fence.SetEventOnCompletion(val, self.event).is_ok()
+                            {
+                                WaitForSingleObject(self.event, 5000);
+                            }
+                            let mut rb_ptr: *mut c_void = std::ptr::null_mut();
+                            if rb.Map(0, None, Some(&mut rb_ptr)).is_ok() {
+                                let slice = std::slice::from_raw_parts(
+                                    rb_ptr.cast::<u8>(),
+                                    buffer_bytes as usize,
+                                );
+                                verified_exact = ranges.iter().all(|&(s, e)| {
+                                    slice[s as usize..e as usize]
+                                        == host_payload[s as usize..e as usize]
+                                });
+                                rb.Unmap(0, None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let stats = recorder.compute_stats();
+        let saved_pct = if buffer_bytes > 0 {
+            100.0 * (1.0 - (dirty_bytes as f64 / buffer_bytes as f64)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        Ok(CoalescedBenchReport {
+            backend: BackendKind::D3D12,
+            route,
+            full_buffer_bytes: buffer_bytes,
+            dirty_bytes_uploaded: dirty_bytes,
+            region_count: ranges.len(),
+            avg_cpu_submit_ms: total_cpu_ms / (iterations as f64),
+            avg_total_ms: total_ms / (iterations as f64),
+            p95_ms: stats.p95_ms,
+            p99_ms: stats.p99_ms,
+            pcie_bytes_saved_pct: saved_pct,
+            verified_exact,
+        })
+    }
+
+    /// Benchmarks CPU/GPU Decoupling using an N-in-flight staging & command allocator ring on D3D12
+    /// `COPY` queue. `in_flight_slots = 1` (or `XUMA_SYNC_UPLOAD=1`) waits every frame;
+    /// `in_flight_slots = 3` overlaps CPU staging with DMA copy execution.
+    pub fn bench_decoupled_multiframe_ring(
+        &self,
+        frames: usize,
+        in_flight_slots: usize,
+        payload_bytes: u64,
+    ) -> Result<DecoupledRingBenchReport, HalError> {
+        let frames = frames.max(8);
+        let rollback_sync = std::env::var_os("XUMA_SYNC_UPLOAD").is_some_and(|v| v == "1");
+        let slots = if rollback_sync {
+            1
+        } else {
+            in_flight_slots.clamp(1, 4)
+        };
+        let payload_bytes = payload_bytes.max(4096);
+
+        struct Slot {
+            staging: ID3D12Resource,
+            ptr: *mut u8,
+            alloc: ID3D12CommandAllocator,
+            list: ID3D12GraphicsCommandList,
+            fence: u64,
+        }
+
+        let dst = self.create_committed_buffer(payload_bytes, MemoryTier::LocalVram)?;
+        let fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .map_err(|e| HalError::Backend(format!("CreateFence(ring): {e}")))?;
+
+        let mut ring: Vec<Slot> = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let staging = self.create_committed_buffer(payload_bytes, MemoryTier::HostStaging)?;
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            unsafe { staging.Map(0, None, Some(&mut ptr)) }
+                .map_err(|e| HalError::Backend(format!("Map(ring): {e}")))?;
+            let alloc: ID3D12CommandAllocator = unsafe {
+                self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+            }
+            .map_err(|e| HalError::Backend(format!("CreateCommandAllocator(ring): {e}")))?;
+            let list: ID3D12GraphicsCommandList = unsafe {
+                self.device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None)
+            }
+            .map_err(|e| HalError::Backend(format!("CreateCommandList(ring): {e}")))?;
+            unsafe { list.Close() }.map_err(|e| HalError::Backend(format!("Close(ring): {e}")))?;
+            ring.push(Slot {
+                staging,
+                ptr: ptr.cast(),
+                alloc,
+                list,
+                fence: 0,
+            });
+        }
+
+        let mut host_payload = vec![0x5Au8; payload_bytes as usize];
+        let mut recorder = FrameTimeRecorder::new(frames);
+        let mut total_submit_ms = 0.0f64;
+        let mut total_wait_ms = 0.0f64;
+        let mut total_frame_ms = 0.0f64;
+        let warmup = slots.max(2);
+        let total_iters = frames + warmup;
+        let mut last_pattern = 0u8;
+
+        for i in 0..total_iters {
+            let slot_idx = i % slots;
+            let frame_t0 = Instant::now();
+            let mut wait_ms = 0.0f64;
+
+            if ring[slot_idx].fence > 0 {
+                let target = ring[slot_idx].fence;
+                if unsafe { fence.GetCompletedValue() } < target {
+                    let wt = Instant::now();
+                    unsafe {
+                        fence
+                            .SetEventOnCompletion(target, self.event)
+                            .map_err(|e| HalError::Backend(format!("SetEventOnCompletion: {e}")))?;
+                        WaitForSingleObject(self.event, 5000);
+                    }
+                    wait_ms = wt.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+
+            let pat = ((i * 17 + 3) & 0xFF) as u8;
+            host_payload.fill(pat);
+            last_pattern = pat;
+
+            let sub_t0 = Instant::now();
+            let sig_val = (i + 1) as u64;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    host_payload.as_ptr(),
+                    ring[slot_idx].ptr,
+                    payload_bytes as usize,
+                );
+                ring[slot_idx]
+                    .alloc
+                    .Reset()
+                    .map_err(|e| HalError::Backend(format!("Reset alloc: {e}")))?;
+                ring[slot_idx]
+                    .list
+                    .Reset(&ring[slot_idx].alloc, None)
+                    .map_err(|e| HalError::Backend(format!("Reset list: {e}")))?;
+                ring[slot_idx]
+                    .list
+                    .CopyBufferRegion(&dst, 0, &ring[slot_idx].staging, 0, payload_bytes);
+                ring[slot_idx]
+                    .list
+                    .Close()
+                    .map_err(|e| HalError::Backend(format!("Close list: {e}")))?;
+                let cmd_lists = [Some(ring[slot_idx].list.cast::<ID3D12CommandList>().unwrap())];
+                self.copy_queue.ExecuteCommandLists(&cmd_lists);
+                self.copy_queue
+                    .Signal(&fence, sig_val)
+                    .map_err(|e| HalError::Backend(format!("Signal(ring): {e}")))?;
+            }
+            ring[slot_idx].fence = sig_val;
+            let submit_ms = sub_t0.elapsed().as_secs_f64() * 1000.0;
+
+            if slots == 1 && unsafe { fence.GetCompletedValue() } < sig_val {
+                let wt = Instant::now();
+                unsafe {
+                    fence
+                        .SetEventOnCompletion(sig_val, self.event)
+                        .map_err(|e| HalError::Backend(format!("SetEventOnCompletion: {e}")))?;
+                    WaitForSingleObject(self.event, 5000);
+                }
+                wait_ms += wt.elapsed().as_secs_f64() * 1000.0;
+            }
+
+            let frame_ms = frame_t0.elapsed().as_secs_f64() * 1000.0;
+            if i >= warmup {
+                total_submit_ms += submit_ms;
+                total_wait_ms += wait_ms;
+                total_frame_ms += frame_ms;
+                recorder.push_ms(frame_ms);
+            }
+        }
+
+        let final_val = total_iters as u64;
+        if unsafe { fence.GetCompletedValue() } < final_val {
+            unsafe {
+                fence
+                    .SetEventOnCompletion(final_val, self.event)
+                    .map_err(|e| HalError::Backend(format!("SetEventOnCompletion(end): {e}")))?;
+                WaitForSingleObject(self.event, 5000);
+            }
+        }
+
+        let mut verified_exact = false;
+        if let Ok(rb) = self.create_committed_buffer(payload_bytes, MemoryTier::HostReadback) {
+            let rb_val = final_val + 1;
+            unsafe {
+                if ring[0].alloc.Reset().is_ok()
+                    && ring[0].list.Reset(&ring[0].alloc, None).is_ok()
+                {
+                    ring[0].list.CopyBufferRegion(&rb, 0, &dst, 0, payload_bytes);
+                    if ring[0].list.Close().is_ok() {
+                        let cmd_lists = [Some(ring[0].list.cast::<ID3D12CommandList>().unwrap())];
+                        self.copy_queue.ExecuteCommandLists(&cmd_lists);
+                        if self.copy_queue.Signal(&fence, rb_val).is_ok() {
+                            if fence.GetCompletedValue() < rb_val
+                                && fence.SetEventOnCompletion(rb_val, self.event).is_ok()
+                            {
+                                WaitForSingleObject(self.event, 5000);
+                            }
+                            let mut rb_ptr: *mut c_void = std::ptr::null_mut();
+                            if rb.Map(0, None, Some(&mut rb_ptr)).is_ok() {
+                                let slice = std::slice::from_raw_parts(
+                                    rb_ptr.cast::<u8>(),
+                                    payload_bytes as usize,
+                                );
+                                verified_exact = slice.iter().all(|&b| b == last_pattern);
+                                rb.Unmap(0, None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for s in &ring {
+            unsafe { s.staging.Unmap(0, None) };
+        }
+
+        let stats = recorder.compute_stats();
+        let avg_frame_ms = total_frame_ms / (frames as f64);
+        let gb = (payload_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+        let throughput_gb_s = if avg_frame_ms > 0.0 {
+            gb / (avg_frame_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        Ok(DecoupledRingBenchReport {
+            backend: BackendKind::D3D12,
+            in_flight_slots: slots,
+            frames,
+            payload_bytes,
+            avg_cpu_submit_ms: total_submit_ms / (frames as f64),
+            avg_cpu_wait_ms: total_wait_ms / (frames as f64),
+            avg_frame_ms,
+            p95_ms: stats.p95_ms,
+            p99_ms: stats.p99_ms,
+            one_pct_low_fps: stats.one_percent_low_fps,
+            throughput_gb_s,
+            dedicated_copy_queue: true,
+            verified_exact,
         })
     }
 }
@@ -667,5 +1138,45 @@ mod tests {
             .unwrap();
         assert!(res.avg_total_ms > 0.0);
         assert!(res.throughput_gb_s > 0.0);
+    }
+
+    #[test]
+    fn d3d12_phase_f3_rebar_vs_coalesced_staging_ab_real_gpu() {
+        let dev = D3D12Device::new().expect("D3D12 device should initialize on Windows");
+        let buf_bytes = 4 * (1 << 20);
+        let full_range = [(0u64, buf_bytes)];
+        let dirty: Vec<(u64, u64)> = (0..16u64)
+            .map(|i| {
+                let off = i * 256 * 1024;
+                (off, off + 4096)
+            })
+            .collect();
+
+        let full = dev
+            .bench_coalesced_transfer(16, buf_bytes, &full_range, TransferRoute::ConventionalDirect)
+            .unwrap();
+        let copy_q = dev
+            .bench_coalesced_transfer(16, buf_bytes, &dirty, TransferRoute::AsyncCopyQueue)
+            .unwrap();
+        let rebar = dev
+            .bench_coalesced_transfer(16, buf_bytes, &dirty, TransferRoute::GpuUploadHeap)
+            .unwrap();
+
+        assert!(full.verified_exact);
+        assert!(copy_q.verified_exact);
+        assert!(rebar.verified_exact);
+        assert!(copy_q.pcie_bytes_saved_pct > 90.0);
+        assert!(rebar.pcie_bytes_saved_pct > 90.0);
+    }
+
+    #[test]
+    fn d3d12_decoupled_multiframe_ring_real_gpu() {
+        let dev = D3D12Device::new().expect("D3D12 device should initialize on Windows");
+        assert!(dev.has_async_compute_queue());
+        let sync1 = dev.bench_decoupled_multiframe_ring(24, 1, 2 << 20).unwrap();
+        let ring3 = dev.bench_decoupled_multiframe_ring(24, 3, 2 << 20).unwrap();
+        assert!(sync1.verified_exact);
+        assert!(ring3.verified_exact);
+        assert!(ring3.dedicated_copy_queue);
     }
 }

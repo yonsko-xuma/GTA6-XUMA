@@ -19,6 +19,7 @@ pub mod sparse;
 pub mod spirv_gfx;
 pub mod spirv_rt;
 pub mod swapchain;
+pub mod sync2;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -73,6 +74,7 @@ const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 const VK_QUEUE_GRAPHICS_BIT: u32 = 0x1;
 const VK_QUEUE_COMPUTE_BIT: u32 = 0x2;
 const VK_QUEUE_TRANSFER_BIT: u32 = 0x4;
+const VK_QUEUE_SPARSE_BINDING_BIT: u32 = 0x8;
 
 pub(crate) const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
 pub(crate) const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
@@ -290,10 +292,10 @@ pub(crate) struct VkCommandBufferBeginInfo {
 }
 
 #[repr(C)]
-struct VkBufferCopy {
-    src_offset: VkDeviceSize,
-    dst_offset: VkDeviceSize,
-    size: VkDeviceSize,
+pub(crate) struct VkBufferCopy {
+    pub(crate) src_offset: VkDeviceSize,
+    pub(crate) dst_offset: VkDeviceSize,
+    pub(crate) size: VkDeviceSize,
 }
 
 #[repr(C)]
@@ -417,6 +419,41 @@ pub struct TransferBenchResult {
     pub frame_stats: FrameTimeStats,
 }
 
+/// Phase F3 A/B transfer benchmark report comparing full-buffer copies vs
+/// 64-byte coalesced dirty ranges over `AsyncCopyQueue` and `GpuUploadHeap` (ReBAR).
+#[derive(Clone, Debug)]
+pub struct CoalescedBenchReport {
+    pub backend: BackendKind,
+    pub route: TransferRoute,
+    pub full_buffer_bytes: u64,
+    pub dirty_bytes_uploaded: u64,
+    pub region_count: usize,
+    pub avg_cpu_submit_ms: f64,
+    pub avg_total_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub pcie_bytes_saved_pct: f64,
+    pub verified_exact: bool,
+}
+
+/// Phase 2 CPU/GPU Decoupling N-in-flight multi-frame ring transfer benchmark report.
+#[derive(Clone, Debug)]
+pub struct DecoupledRingBenchReport {
+    pub backend: BackendKind,
+    pub in_flight_slots: usize,
+    pub frames: usize,
+    pub payload_bytes: u64,
+    pub avg_cpu_submit_ms: f64,
+    pub avg_cpu_wait_ms: f64,
+    pub avg_frame_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub one_pct_low_fps: f64,
+    pub throughput_gb_s: f64,
+    pub dedicated_copy_queue: bool,
+    pub verified_exact: bool,
+}
+
 pub(crate) struct VkBufferAlloc {
     pub(crate) buffer: VkBuffer,
     pub(crate) memory: VkDeviceMemory,
@@ -445,8 +482,9 @@ pub(crate) struct VkFns {
     pub(crate) reset_cmd: PfnResetCommandBuffer,
     pub(crate) begin_cmd: PfnBeginCommandBuffer,
     pub(crate) end_cmd: PfnEndCommandBuffer,
-    cmd_copy: PfnCmdCopyBuffer,
+    pub(crate) cmd_copy: PfnCmdCopyBuffer,
     pub(crate) queue_submit: PfnQueueSubmit,
+    pub(crate) cmd_pipeline_barrier2: Option<sync2::PfnCmdPipelineBarrier2>,
 }
 
 struct VkTransferRing {
@@ -472,8 +510,13 @@ pub struct VulkanDevice {
     pub(crate) get_dev_proc: PfnGetDeviceProcAddr,
     pub(crate) gfx_family: u32,
     pub(crate) gfx_queue: VkQueue,
-    dma_family: u32,
-    dma_queue: VkQueue,
+    pub(crate) dma_family: u32,
+    pub(crate) dma_queue: VkQueue,
+    pub(crate) compute_family: u32,
+    pub(crate) compute_queue: VkQueue,
+    pub(crate) sparse_family: u32,
+    pub(crate) sparse_queue: VkQueue,
+    sync2_enabled: bool,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub(crate) caps: GfxCapabilities,
     device_name: String,
@@ -704,6 +747,33 @@ impl VulkanDevice {
             .map(|i| i as u32)
             .unwrap_or(gfx_family);
 
+        // Prefer a dedicated Async Compute queue family (COMPUTE without GRAPHICS).
+        let compute_family = q_props
+            .iter()
+            .position(|q| {
+                (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0
+                    && (q.queue_flags & VK_QUEUE_GRAPHICS_BIT) == 0
+            })
+            .map(|i| i as u32)
+            .unwrap_or(gfx_family);
+
+        // Prefer a non-graphics queue family capable of SPARSE_BINDING + TRANSFER so sparse
+        // virtual-page binds run asynchronously without stalling the graphics queue.
+        let sparse_family = q_props
+            .iter()
+            .position(|q| {
+                (q.queue_flags & VK_QUEUE_SPARSE_BINDING_BIT) != 0
+                    && (q.queue_flags & VK_QUEUE_TRANSFER_BIT) != 0
+                    && (q.queue_flags & VK_QUEUE_GRAPHICS_BIT) == 0
+            })
+            .or_else(|| {
+                q_props
+                    .iter()
+                    .position(|q| (q.queue_flags & VK_QUEUE_SPARSE_BINDING_BIT) != 0)
+            })
+            .map(|i| i as u32)
+            .unwrap_or(gfx_family);
+
         let prio = 1.0f32;
         let mut q_cis = vec![VkDeviceQueueCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -723,10 +793,38 @@ impl VulkanDevice {
                 p_queue_priorities: &prio,
             });
         }
+        if compute_family != gfx_family && compute_family != dma_family {
+            q_cis.push(VkDeviceQueueCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                queue_family_index: compute_family,
+                queue_count: 1,
+                p_queue_priorities: &prio,
+            });
+        }
+        if sparse_family != gfx_family
+            && sparse_family != dma_family
+            && sparse_family != compute_family
+        {
+            q_cis.push(VkDeviceQueueCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                queue_family_index: sparse_family,
+                queue_count: 1,
+                p_queue_priorities: &prio,
+            });
+        }
 
-        let mut timeline_feat = VkPhysicalDeviceTimelineSemaphoreFeatures {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        let mut sync2_feat = sync2::VkPhysicalDeviceSynchronization2Features {
+            s_type: sync2::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
             p_next: null_mut(),
+            synchronization2: 1,
+        };
+        let timeline_feat = VkPhysicalDeviceTimelineSemaphoreFeatures {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+            p_next: (&raw mut sync2_feat).cast(),
             timeline_semaphore: 1,
         };
 
@@ -735,9 +833,9 @@ impl VulkanDevice {
         enabled_features[44] = 1; // sparseBinding
         enabled_features[46] = 1; // sparseResidencyImage2D
 
-        let dev_ci = VkDeviceCreateInfo {
+        let mut dev_ci = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: (&raw mut timeline_feat).cast(),
+            p_next: (&raw const timeline_feat).cast(),
             flags: 0,
             queue_create_info_count: q_cis.len() as u32,
             p_queue_create_infos: q_cis.as_ptr(),
@@ -748,8 +846,20 @@ impl VulkanDevice {
             p_enabled_features: enabled_features.as_ptr().cast(),
         };
 
+        let mut sync2_enabled = true;
         let mut device: VkDevice = null_mut();
-        let res = unsafe { create_dev(phys, &dev_ci, null(), &mut device) };
+        let mut res = unsafe { create_dev(phys, &dev_ci, null(), &mut device) };
+        if res != VK_SUCCESS || device.is_null() {
+            sync2_enabled = false;
+            let timeline_only_feat = VkPhysicalDeviceTimelineSemaphoreFeatures {
+                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                p_next: null_mut(),
+                timeline_semaphore: 1,
+            };
+            dev_ci.p_next = (&raw const timeline_only_feat).cast();
+            device = null_mut();
+            res = unsafe { create_dev(phys, &dev_ci, null(), &mut device) };
+        }
         if res != VK_SUCCESS || device.is_null() {
             unsafe {
                 destroy_instance(instance, null());
@@ -762,10 +872,43 @@ impl VulkanDevice {
             unsafe { load_dev_fn(get_dev_proc, device, c"vkGetDeviceQueue") }?;
         let mut gfx_queue: VkQueue = null_mut();
         let mut dma_queue: VkQueue = null_mut();
+        let mut compute_queue: VkQueue = null_mut();
+        let mut sparse_queue: VkQueue = null_mut();
         unsafe {
             get_queue(device, gfx_family, 0, &mut gfx_queue);
-            get_queue(device, dma_family, 0, &mut dma_queue);
+            if dma_family == gfx_family {
+                dma_queue = gfx_queue;
+            } else {
+                get_queue(device, dma_family, 0, &mut dma_queue);
+            }
+            if compute_family == gfx_family {
+                compute_queue = gfx_queue;
+            } else if compute_family == dma_family {
+                compute_queue = dma_queue;
+            } else {
+                get_queue(device, compute_family, 0, &mut compute_queue);
+            }
+            if sparse_family == gfx_family {
+                sparse_queue = gfx_queue;
+            } else if sparse_family == dma_family {
+                sparse_queue = dma_queue;
+            } else if sparse_family == compute_family {
+                sparse_queue = compute_queue;
+            } else {
+                get_queue(device, sparse_family, 0, &mut sparse_queue);
+            }
         }
+
+        let cmd_pipeline_barrier2 = if sync2_enabled {
+            unsafe {
+                load_dev_fn(get_dev_proc, device, c"vkCmdPipelineBarrier2")
+                    .ok()
+                    .or_else(|| load_dev_fn(get_dev_proc, device, c"vkCmdPipelineBarrier2KHR").ok())
+            }
+        } else {
+            None
+        };
+        sync2_enabled = sync2_enabled && cmd_pipeline_barrier2.is_some();
 
         let fns = VkFns {
             destroy_instance,
@@ -796,6 +939,7 @@ impl VulkanDevice {
             end_cmd: unsafe { load_dev_fn(get_dev_proc, device, c"vkEndCommandBuffer") }?,
             cmd_copy: unsafe { load_dev_fn(get_dev_proc, device, c"vkCmdCopyBuffer") }?,
             queue_submit: unsafe { load_dev_fn(get_dev_proc, device, c"vkQueueSubmit") }?,
+            cmd_pipeline_barrier2,
         };
 
         let mut rebar_heap_bytes = 0u64;
@@ -815,7 +959,7 @@ impl VulkanDevice {
             backend: Some(BackendKind::Vulkan),
             gpu_upload_rebar: rebar_heap_bytes > (256 << 20),
             async_transfer_queue: dma_family != gfx_family,
-            async_compute_queue: true,
+            async_compute_queue: compute_family != gfx_family,
             sparse_resources: true,
             timeline_sync: true,
             bindless_descriptors: true,
@@ -835,6 +979,11 @@ impl VulkanDevice {
             gfx_queue,
             dma_family,
             dma_queue,
+            compute_family,
+            compute_queue,
+            sparse_family,
+            sparse_queue,
+            sync2_enabled,
             mem_props,
             caps,
             device_name,
@@ -848,6 +997,63 @@ impl VulkanDevice {
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    pub fn dedicated_dma_queue(&self) -> bool {
+        self.dma_family != self.gfx_family
+    }
+
+    pub fn dedicated_compute_queue(&self) -> bool {
+        self.compute_family != self.gfx_family
+    }
+
+    pub fn dedicated_sparse_queue(&self) -> bool {
+        self.sparse_family != self.gfx_family
+    }
+
+    pub fn synchronization2_supported(&self) -> bool {
+        self.sync2_enabled
+    }
+
+    pub(crate) fn create_timeline_semaphore(&self, initial_value: u64) -> Result<VkSemaphore, HalError> {
+        let type_ci = VkSemaphoreTypeCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            p_next: null(),
+            semaphore_type: VK_SEMAPHORE_TYPE_TIMELINE,
+            initial_value,
+        };
+        let ci = VkSemaphoreCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            p_next: (&raw const type_ci).cast(),
+            flags: 0,
+        };
+        let mut sem: VkSemaphore = 0;
+        let res = unsafe { (self.fns.create_sem)(self.device, &ci, null(), &mut sem) };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkCreateSemaphore(timeline): {res}")));
+        }
+        Ok(sem)
+    }
+
+    pub(crate) fn wait_timeline_semaphore(
+        &self,
+        sem: VkSemaphore,
+        value: u64,
+        timeout_ns: u64,
+    ) -> Result<(), HalError> {
+        let wait_info = VkSemaphoreWaitInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            p_next: null(),
+            flags: 0,
+            semaphore_count: 1,
+            p_semaphores: &sem,
+            p_values: &value,
+        };
+        let res = unsafe { (self.fns.wait_sems)(self.device, &wait_info, timeout_ns) };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkWaitSemaphores({value}): {res}")));
+        }
+        Ok(())
     }
 
     pub(crate) fn find_memory_type(&self, type_bits: u32, required: u32, avoid: u32) -> Option<u32> {
@@ -1167,6 +1373,661 @@ impl VulkanDevice {
             avg_total_ms: avg_tot,
             throughput_gb_s,
             frame_stats: recorder.compute_stats(),
+        })
+    }
+
+    /// Runs a live GPU A/B transfer benchmark over only the provided coalesced dirty byte ranges.
+    /// For `TransferRoute::GpuUploadHeap` (ReBAR), writes directly to mapped VRAM without staging
+    /// or `vkQueueSubmit`; for `AsyncCopyQueue` / `ConventionalDirect`, packs only dirty ranges into
+    /// host staging and executes a single batched `vkCmdCopyBuffer`. Verifies exact readback bytes.
+    pub fn bench_coalesced_transfer(
+        &self,
+        iterations: usize,
+        buffer_bytes: u64,
+        dirty_ranges: &[(u64, u64)],
+        route: TransferRoute,
+    ) -> Result<CoalescedBenchReport, HalError> {
+        let iterations = iterations.max(4);
+        let ranges: Vec<(u64, u64)> = dirty_ranges
+            .iter()
+            .copied()
+            .filter_map(|(s, e)| {
+                let cs = s.min(buffer_bytes);
+                let ce = e.min(buffer_bytes);
+                (cs < ce).then_some((cs, ce))
+            })
+            .collect();
+        if ranges.is_empty() {
+            return Err(HalError::Backend(
+                "dirty_ranges must contain at least one non-empty range".to_string(),
+            ));
+        }
+
+        let dirty_bytes: u64 = ranges.iter().map(|(s, e)| e - s).sum();
+        let host_payload: Vec<u8> = (0..buffer_bytes as usize)
+            .map(|i| ((i.wrapping_mul(31)) ^ 0xA5) as u8)
+            .collect();
+
+        let (dst, mut staging_opt) = if route == TransferRoute::GpuUploadHeap {
+            if !self.caps.gpu_upload_rebar {
+                return Err(HalError::Backend(
+                    "GPU upload ReBAR heap not supported on this adapter".to_string(),
+                ));
+            }
+            (self.alloc_raw_buffer(buffer_bytes, MemoryTier::UploadReBar)?, None)
+        } else {
+            let dst = self.alloc_raw_buffer(buffer_bytes, MemoryTier::LocalVram)?;
+            let src = self.alloc_raw_buffer(dirty_bytes.max(256), MemoryTier::HostStaging)?;
+            (dst, Some(src))
+        };
+
+        let mut mapped_ptr: *mut c_void = null_mut();
+        let map_mem = staging_opt.as_ref().map_or(dst.memory, |s| s.memory);
+        let map_size = staging_opt.as_ref().map_or(buffer_bytes, |_| dirty_bytes.max(256));
+        let res = unsafe { (self.fns.map_mem)(self.device, map_mem, 0, map_size, 0, &mut mapped_ptr) };
+        if res != VK_SUCCESS {
+            unsafe {
+                if let Some(src) = staging_opt.take() {
+                    (self.fns.destroy_buffer)(self.device, src.buffer, null());
+                    (self.fns.free_mem)(self.device, src.memory, null());
+                }
+                (self.fns.destroy_buffer)(self.device, dst.buffer, null());
+                (self.fns.free_mem)(self.device, dst.memory, null());
+            }
+            return Err(HalError::Backend(format!("vkMapMemory(coalesced): {res}")));
+        }
+
+        let (queue, q_family) = match route {
+            TransferRoute::ConventionalDirect => (self.gfx_queue, self.gfx_family),
+            TransferRoute::AsyncCopyQueue | TransferRoute::GpuUploadHeap => {
+                (self.dma_queue, self.dma_family)
+            }
+        };
+
+        let mut pool: VkCommandPool = 0;
+        let res = unsafe {
+            (self.fns.create_pool)(
+                self.device,
+                &VkCommandPoolCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                    queue_family_index: q_family,
+                },
+                null(),
+                &mut pool,
+            )
+        };
+        if res != VK_SUCCESS {
+            unsafe {
+                (self.fns.unmap_mem)(self.device, map_mem);
+                if let Some(src) = staging_opt.take() {
+                    (self.fns.destroy_buffer)(self.device, src.buffer, null());
+                    (self.fns.free_mem)(self.device, src.memory, null());
+                }
+                (self.fns.destroy_buffer)(self.device, dst.buffer, null());
+                (self.fns.free_mem)(self.device, dst.memory, null());
+            }
+            return Err(HalError::Backend(format!("vkCreateCommandPool(coalesced): {res}")));
+        }
+
+        let mut cmd: VkCommandBuffer = null_mut();
+        let res = unsafe {
+            (self.fns.alloc_cmds)(
+                self.device,
+                &VkCommandBufferAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    p_next: null(),
+                    command_pool: pool,
+                    level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                    command_buffer_count: 1,
+                },
+                &mut cmd,
+            )
+        };
+        if res != VK_SUCCESS {
+            unsafe {
+                (self.fns.destroy_pool)(self.device, pool, null());
+                (self.fns.unmap_mem)(self.device, map_mem);
+                if let Some(src) = staging_opt.take() {
+                    (self.fns.destroy_buffer)(self.device, src.buffer, null());
+                    (self.fns.free_mem)(self.device, src.memory, null());
+                }
+                (self.fns.destroy_buffer)(self.device, dst.buffer, null());
+                (self.fns.free_mem)(self.device, dst.memory, null());
+            }
+            return Err(HalError::Backend(format!(
+                "vkAllocateCommandBuffers(coalesced): {res}"
+            )));
+        }
+
+        let sem = match self.create_timeline_semaphore(0) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.fns.destroy_pool)(self.device, pool, null());
+                    (self.fns.unmap_mem)(self.device, map_mem);
+                    if let Some(src) = staging_opt.take() {
+                        (self.fns.destroy_buffer)(self.device, src.buffer, null());
+                        (self.fns.free_mem)(self.device, src.memory, null());
+                    }
+                    (self.fns.destroy_buffer)(self.device, dst.buffer, null());
+                    (self.fns.free_mem)(self.device, dst.memory, null());
+                }
+                return Err(e);
+            }
+        };
+
+        let mut regions = Vec::with_capacity(ranges.len());
+        let mut pack_off = 0u64;
+        for &(s, e) in &ranges {
+            let len = e - s;
+            regions.push(VkBufferCopy {
+                src_offset: pack_off,
+                dst_offset: s,
+                size: len,
+            });
+            pack_off += len;
+        }
+
+        let mut recorder = FrameTimeRecorder::new(iterations);
+        let mut total_cpu_ms = 0.0f64;
+        let mut total_ms = 0.0f64;
+        let mut next_sig = 0u64;
+
+        for i in 0..(iterations + 2) {
+            let t0 = Instant::now();
+            if route == TransferRoute::GpuUploadHeap {
+                let dst_base = mapped_ptr.cast::<u8>();
+                for &(s, e) in &ranges {
+                    let len = (e - s) as usize;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            host_payload.as_ptr().add(s as usize),
+                            dst_base.add(s as usize),
+                            len,
+                        );
+                    }
+                }
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                if i >= 2 {
+                    total_cpu_ms += elapsed;
+                    total_ms += elapsed;
+                    recorder.push_ms(elapsed);
+                }
+                continue;
+            }
+
+            let src_base = mapped_ptr.cast::<u8>();
+            let mut cursor = 0usize;
+            for &(s, e) in &ranges {
+                let len = (e - s) as usize;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        host_payload.as_ptr().add(s as usize),
+                        src_base.add(cursor),
+                        len,
+                    );
+                }
+                cursor += len;
+            }
+
+            next_sig += 1;
+            let sig_val = next_sig;
+            let begin_ci = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let tl_submit = VkTimelineSemaphoreSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_value_count: 0,
+                p_wait_semaphore_values: null(),
+                signal_semaphore_value_count: 1,
+                p_signal_semaphore_values: &sig_val,
+            };
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: (&raw const tl_submit).cast(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: &cmd,
+                signal_semaphore_count: 1,
+                p_signal_semaphores: &sem,
+            };
+            let src_buf = staging_opt.as_ref().unwrap().buffer;
+            unsafe {
+                (self.fns.reset_cmd)(cmd, 0);
+                (self.fns.begin_cmd)(cmd, &begin_ci);
+                (self.fns.cmd_copy)(cmd, src_buf, dst.buffer, regions.len() as u32, regions.as_ptr());
+                (self.fns.end_cmd)(cmd);
+                let sres = (self.fns.queue_submit)(queue, 1, &submit, 0);
+                if sres != VK_SUCCESS {
+                    (self.fns.destroy_sem)(self.device, sem, null());
+                    (self.fns.destroy_pool)(self.device, pool, null());
+                    (self.fns.unmap_mem)(self.device, map_mem);
+                    if let Some(src) = staging_opt.take() {
+                        (self.fns.destroy_buffer)(self.device, src.buffer, null());
+                        (self.fns.free_mem)(self.device, src.memory, null());
+                    }
+                    (self.fns.destroy_buffer)(self.device, dst.buffer, null());
+                    (self.fns.free_mem)(self.device, dst.memory, null());
+                    return Err(HalError::Backend(format!("vkQueueSubmit(coalesced): {sres}")));
+                }
+            }
+            let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.wait_timeline_semaphore(sem, sig_val, 5_000_000_000)?;
+            let iter_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if i >= 2 {
+                total_cpu_ms += cpu_ms;
+                total_ms += iter_ms;
+                recorder.push_ms(iter_ms);
+            }
+        }
+
+        // Verify exact GPU memory contents outside timed loop via readback.
+        let mut verified_exact = false;
+        unsafe { (self.fns.unmap_mem)(self.device, map_mem) };
+        if let Ok(rb) = self.alloc_raw_buffer(buffer_bytes, MemoryTier::HostReadback) {
+            next_sig += 1;
+            let sig_rb = next_sig;
+            let full_copy = VkBufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: buffer_bytes,
+            };
+            let begin_ci = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let tl_rb = VkTimelineSemaphoreSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_value_count: 0,
+                p_wait_semaphore_values: null(),
+                signal_semaphore_value_count: 1,
+                p_signal_semaphore_values: &sig_rb,
+            };
+            let si_rb = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: (&raw const tl_rb).cast(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: &cmd,
+                signal_semaphore_count: 1,
+                p_signal_semaphores: &sem,
+            };
+            unsafe {
+                (self.fns.reset_cmd)(cmd, 0);
+                (self.fns.begin_cmd)(cmd, &begin_ci);
+                (self.fns.cmd_copy)(cmd, dst.buffer, rb.buffer, 1, &full_copy);
+                (self.fns.end_cmd)(cmd);
+                if (self.fns.queue_submit)(queue, 1, &si_rb, 0) == VK_SUCCESS
+                    && self.wait_timeline_semaphore(sem, sig_rb, 5_000_000_000).is_ok()
+                {
+                    let mut rb_ptr: *mut c_void = null_mut();
+                    if (self.fns.map_mem)(self.device, rb.memory, 0, buffer_bytes, 0, &mut rb_ptr)
+                        == VK_SUCCESS
+                    {
+                        let slice = std::slice::from_raw_parts(
+                            rb_ptr.cast::<u8>(),
+                            buffer_bytes as usize,
+                        );
+                        verified_exact = ranges
+                            .iter()
+                            .all(|&(s, e)| slice[s as usize..e as usize] == host_payload[s as usize..e as usize]);
+                        (self.fns.unmap_mem)(self.device, rb.memory);
+                    }
+                }
+                (self.fns.destroy_buffer)(self.device, rb.buffer, null());
+                (self.fns.free_mem)(self.device, rb.memory, null());
+            }
+        }
+
+        unsafe {
+            (self.fns.destroy_sem)(self.device, sem, null());
+            (self.fns.destroy_pool)(self.device, pool, null());
+            if let Some(src) = staging_opt.take() {
+                (self.fns.destroy_buffer)(self.device, src.buffer, null());
+                (self.fns.free_mem)(self.device, src.memory, null());
+            }
+            (self.fns.destroy_buffer)(self.device, dst.buffer, null());
+            (self.fns.free_mem)(self.device, dst.memory, null());
+        }
+
+        let stats = recorder.compute_stats();
+        let saved_pct = if buffer_bytes > 0 {
+            100.0 * (1.0 - (dirty_bytes as f64 / buffer_bytes as f64)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        Ok(CoalescedBenchReport {
+            backend: BackendKind::Vulkan,
+            route,
+            full_buffer_bytes: buffer_bytes,
+            dirty_bytes_uploaded: dirty_bytes,
+            region_count: ranges.len(),
+            avg_cpu_submit_ms: total_cpu_ms / (iterations as f64),
+            avg_total_ms: total_ms / (iterations as f64),
+            p95_ms: stats.p95_ms,
+            p99_ms: stats.p99_ms,
+            pcie_bytes_saved_pct: saved_pct,
+            verified_exact,
+        })
+    }
+
+    /// Benchmarks CPU/GPU Decoupling using an N-in-flight staging & command ring (`dma_queue` +
+    /// timeline semaphore). `in_flight_slots = 1` (or `XUMA_SYNC_UPLOAD=1`) models legacy
+    /// wait-per-submit behavior; `in_flight_slots = 3` overlaps CPU prep with GPU DMA execution.
+    pub fn bench_decoupled_multiframe_ring(
+        &self,
+        frames: usize,
+        in_flight_slots: usize,
+        payload_bytes: u64,
+    ) -> Result<DecoupledRingBenchReport, HalError> {
+        let frames = frames.max(8);
+        let rollback_sync = std::env::var_os("XUMA_SYNC_UPLOAD").is_some_and(|v| v == "1");
+        let slots = if rollback_sync {
+            1
+        } else {
+            in_flight_slots.clamp(1, 4)
+        };
+        let payload_bytes = payload_bytes.max(4096);
+
+        struct Slot {
+            staging: VkBufferAlloc,
+            ptr: *mut u8,
+            pool: VkCommandPool,
+            cmd: VkCommandBuffer,
+            fence: u64,
+        }
+
+        let dst = self.alloc_raw_buffer(payload_bytes, MemoryTier::LocalVram)?;
+        let sem = match self.create_timeline_semaphore(0) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.fns.destroy_buffer)(self.device, dst.buffer, null());
+                    (self.fns.free_mem)(self.device, dst.memory, null());
+                }
+                return Err(e);
+            }
+        };
+
+        let mut ring: Vec<Slot> = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let staging = self.alloc_raw_buffer(payload_bytes, MemoryTier::HostStaging)?;
+            let mut ptr: *mut c_void = null_mut();
+            let mres =
+                unsafe { (self.fns.map_mem)(self.device, staging.memory, 0, payload_bytes, 0, &mut ptr) };
+            let mut pool: VkCommandPool = 0;
+            let pres = unsafe {
+                (self.fns.create_pool)(
+                    self.device,
+                    &VkCommandPoolCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                        p_next: null(),
+                        flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                        queue_family_index: self.dma_family,
+                    },
+                    null(),
+                    &mut pool,
+                )
+            };
+            let mut cmd: VkCommandBuffer = null_mut();
+            let cres = if pres == VK_SUCCESS {
+                unsafe {
+                    (self.fns.alloc_cmds)(
+                        self.device,
+                        &VkCommandBufferAllocateInfo {
+                            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                            p_next: null(),
+                            command_pool: pool,
+                            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                            command_buffer_count: 1,
+                        },
+                        &mut cmd,
+                    )
+                }
+            } else {
+                pres
+            };
+            if mres != VK_SUCCESS || pres != VK_SUCCESS || cres != VK_SUCCESS {
+                unsafe {
+                    if pool != 0 {
+                        (self.fns.destroy_pool)(self.device, pool, null());
+                    }
+                    if !ptr.is_null() {
+                        (self.fns.unmap_mem)(self.device, staging.memory);
+                    }
+                    (self.fns.destroy_buffer)(self.device, staging.buffer, null());
+                    (self.fns.free_mem)(self.device, staging.memory, null());
+                    for s in ring.drain(..) {
+                        (self.fns.destroy_pool)(self.device, s.pool, null());
+                        (self.fns.unmap_mem)(self.device, s.staging.memory);
+                        (self.fns.destroy_buffer)(self.device, s.staging.buffer, null());
+                        (self.fns.free_mem)(self.device, s.staging.memory, null());
+                    }
+                    (self.fns.destroy_sem)(self.device, sem, null());
+                    (self.fns.destroy_buffer)(self.device, dst.buffer, null());
+                    (self.fns.free_mem)(self.device, dst.memory, null());
+                }
+                return Err(HalError::Backend("failed to init Vk decoupled ring slot".to_string()));
+            }
+            ring.push(Slot {
+                staging,
+                ptr: ptr.cast(),
+                pool,
+                cmd,
+                fence: 0,
+            });
+        }
+
+        let mut host_payload = vec![0x5Au8; payload_bytes as usize];
+        let mut recorder = FrameTimeRecorder::new(frames);
+        let mut total_submit_ms = 0.0f64;
+        let mut total_wait_ms = 0.0f64;
+        let mut total_frame_ms = 0.0f64;
+        let warmup = slots.max(2);
+        let total_iters = frames + warmup;
+        let mut last_pattern = 0u8;
+
+        for i in 0..total_iters {
+            let slot_idx = i % slots;
+            let frame_t0 = Instant::now();
+            let mut wait_ms = 0.0f64;
+
+            if ring[slot_idx].fence > 0 {
+                let target = ring[slot_idx].fence;
+                let mut completed = 0u64;
+                unsafe { (self.fns.get_sem_val)(self.device, sem, &mut completed) };
+                if completed < target {
+                    let wt = Instant::now();
+                    self.wait_timeline_semaphore(sem, target, 5_000_000_000)?;
+                    wait_ms = wt.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+
+            let pat = ((i * 17 + 3) & 0xFF) as u8;
+            host_payload.fill(pat);
+            last_pattern = pat;
+
+            let sub_t0 = Instant::now();
+            let sig_val = (i + 1) as u64;
+            let begin_ci = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let region = VkBufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: payload_bytes,
+            };
+            let tl_submit = VkTimelineSemaphoreSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_value_count: 0,
+                p_wait_semaphore_values: null(),
+                signal_semaphore_value_count: 1,
+                p_signal_semaphore_values: &sig_val,
+            };
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: (&raw const tl_submit).cast(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: &ring[slot_idx].cmd,
+                signal_semaphore_count: 1,
+                p_signal_semaphores: &sem,
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    host_payload.as_ptr(),
+                    ring[slot_idx].ptr,
+                    payload_bytes as usize,
+                );
+                (self.fns.reset_cmd)(ring[slot_idx].cmd, 0);
+                (self.fns.begin_cmd)(ring[slot_idx].cmd, &begin_ci);
+                (self.fns.cmd_copy)(
+                    ring[slot_idx].cmd,
+                    ring[slot_idx].staging.buffer,
+                    dst.buffer,
+                    1,
+                    &region,
+                );
+                (self.fns.end_cmd)(ring[slot_idx].cmd);
+                let sres = (self.fns.queue_submit)(self.dma_queue, 1, &submit, 0);
+                if sres != VK_SUCCESS {
+                    return Err(HalError::Backend(format!("vkQueueSubmit(ring): {sres}")));
+                }
+            }
+            ring[slot_idx].fence = sig_val;
+            let submit_ms = sub_t0.elapsed().as_secs_f64() * 1000.0;
+
+            if slots == 1 {
+                let wt = Instant::now();
+                self.wait_timeline_semaphore(sem, sig_val, 5_000_000_000)?;
+                wait_ms += wt.elapsed().as_secs_f64() * 1000.0;
+            }
+
+            let frame_ms = frame_t0.elapsed().as_secs_f64() * 1000.0;
+            if i >= warmup {
+                total_submit_ms += submit_ms;
+                total_wait_ms += wait_ms;
+                total_frame_ms += frame_ms;
+                recorder.push_ms(frame_ms);
+            }
+        }
+
+        // Wait final frame before verifying readback.
+        self.wait_timeline_semaphore(sem, total_iters as u64, 5_000_000_000)?;
+
+        let mut verified_exact = false;
+        if let Ok(rb) = self.alloc_raw_buffer(payload_bytes, MemoryTier::HostReadback) {
+            let sig_rb = (total_iters + 1) as u64;
+            let full_copy = VkBufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: payload_bytes,
+            };
+            let begin_ci = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            let tl_rb = VkTimelineSemaphoreSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_value_count: 0,
+                p_wait_semaphore_values: null(),
+                signal_semaphore_value_count: 1,
+                p_signal_semaphore_values: &sig_rb,
+            };
+            let si_rb = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: (&raw const tl_rb).cast(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: &ring[0].cmd,
+                signal_semaphore_count: 1,
+                p_signal_semaphores: &sem,
+            };
+            unsafe {
+                (self.fns.reset_cmd)(ring[0].cmd, 0);
+                (self.fns.begin_cmd)(ring[0].cmd, &begin_ci);
+                (self.fns.cmd_copy)(ring[0].cmd, dst.buffer, rb.buffer, 1, &full_copy);
+                (self.fns.end_cmd)(ring[0].cmd);
+                if (self.fns.queue_submit)(self.dma_queue, 1, &si_rb, 0) == VK_SUCCESS
+                    && self.wait_timeline_semaphore(sem, sig_rb, 5_000_000_000).is_ok()
+                {
+                    let mut rb_ptr: *mut c_void = null_mut();
+                    if (self.fns.map_mem)(self.device, rb.memory, 0, payload_bytes, 0, &mut rb_ptr)
+                        == VK_SUCCESS
+                    {
+                        let slice = std::slice::from_raw_parts(
+                            rb_ptr.cast::<u8>(),
+                            payload_bytes as usize,
+                        );
+                        verified_exact = slice.iter().all(|&b| b == last_pattern);
+                        (self.fns.unmap_mem)(self.device, rb.memory);
+                    }
+                }
+                (self.fns.destroy_buffer)(self.device, rb.buffer, null());
+                (self.fns.free_mem)(self.device, rb.memory, null());
+            }
+        }
+
+        unsafe {
+            for s in ring {
+                (self.fns.destroy_pool)(self.device, s.pool, null());
+                (self.fns.unmap_mem)(self.device, s.staging.memory);
+                (self.fns.destroy_buffer)(self.device, s.staging.buffer, null());
+                (self.fns.free_mem)(self.device, s.staging.memory, null());
+            }
+            (self.fns.destroy_sem)(self.device, sem, null());
+            (self.fns.destroy_buffer)(self.device, dst.buffer, null());
+            (self.fns.free_mem)(self.device, dst.memory, null());
+        }
+
+        let stats = recorder.compute_stats();
+        let avg_frame_ms = total_frame_ms / (frames as f64);
+        let gb = (payload_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+        let throughput_gb_s = if avg_frame_ms > 0.0 {
+            gb / (avg_frame_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        Ok(DecoupledRingBenchReport {
+            backend: BackendKind::Vulkan,
+            in_flight_slots: slots,
+            frames,
+            payload_bytes,
+            avg_cpu_submit_ms: total_submit_ms / (frames as f64),
+            avg_cpu_wait_ms: total_wait_ms / (frames as f64),
+            avg_frame_ms,
+            p95_ms: stats.p95_ms,
+            p99_ms: stats.p99_ms,
+            one_pct_low_fps: stats.one_percent_low_fps,
+            throughput_gb_s,
+            dedicated_copy_queue: self.dedicated_dma_queue(),
+            verified_exact,
         })
     }
 }
@@ -1591,5 +2452,153 @@ mod tests {
 
         let cache_bytes = dev.verify_pipeline_cache_roundtrip().unwrap();
         assert!(cache_bytes >= 16);
+    }
+
+    #[test]
+    fn vulkan_sync2_barrier_builder_layouts() {
+        use std::mem::size_of;
+        assert_eq!(
+            size_of::<sync2::VkPhysicalDeviceSynchronization2Features>(),
+            24
+        );
+        assert_eq!(size_of::<sync2::VkMemoryBarrier2>(), 48);
+        assert_eq!(size_of::<sync2::VkBufferMemoryBarrier2>(), 80);
+        assert_eq!(size_of::<sync2::VkImageMemoryBarrier2>(), 96);
+        assert_eq!(size_of::<sync2::VkDependencyInfo>(), 64);
+
+        let mut b = sync2::Sync2BarrierBuilder::new();
+        assert!(b.is_empty());
+        b.memory(
+            sync2::VK_PIPELINE_STAGE_2_COPY_BIT,
+            sync2::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            sync2::VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            sync2::VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        )
+        .buffer(
+            1,
+            0,
+            4096,
+            sync2::VK_PIPELINE_STAGE_2_COPY_BIT,
+            sync2::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            sync2::VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            sync2::VK_ACCESS_2_SHADER_READ_BIT,
+            sync2::VK_QUEUE_FAMILY_IGNORED,
+            sync2::VK_QUEUE_FAMILY_IGNORED,
+        )
+        .image_transition(
+            2,
+            0,
+            1,
+            sync2::VK_IMAGE_LAYOUT_UNDEFINED,
+            sync2::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            sync2::VK_PIPELINE_STAGE_2_NONE,
+            sync2::VK_ACCESS_2_NONE,
+            sync2::VK_PIPELINE_STAGE_2_COPY_BIT,
+            sync2::VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        );
+        assert!(!b.is_empty());
+        assert_eq!(b.barrier_counts(), (1, 1, 1));
+    }
+
+    #[test]
+    fn vulkan_async_sparse_tile_promotion_with_sync2_real_gpu() {
+        let dev = VulkanDevice::new().expect("Vulkan 1.3 device should initialize on RTX 4060 Ti");
+        assert!(dev.synchronization2_supported());
+
+        let rep = dev
+            .verify_async_sparse_tile_promotion_with_sync2(2048, 2048, 12)
+            .unwrap();
+        assert!(rep.used_sync2_barrier);
+        assert!(rep.used_timeline_wait);
+        assert!(rep.mip_tail_bound_bytes > 0);
+        assert!(rep.tile_promoted_bytes >= 65536);
+        assert!(rep.tile_evicted);
+        assert!(rep.vram_saved_pct > 75.0);
+        println!(
+            "ASYNC_SPARSE_SYNC2: virtual={} mip_tail={} tile={} gran={:?} dedicated_sparse_q={} sync2={} timeline={} evicted={} saved={:.1}%",
+            rep.virtual_size_bytes,
+            rep.mip_tail_bound_bytes,
+            rep.tile_promoted_bytes,
+            rep.tile_granularity,
+            rep.dedicated_sparse_queue,
+            rep.used_sync2_barrier,
+            rep.used_timeline_wait,
+            rep.tile_evicted,
+            rep.vram_saved_pct,
+        );
+    }
+
+    #[test]
+    fn vulkan_phase_f3_rebar_vs_coalesced_staging_ab_real_gpu() {
+        let dev = VulkanDevice::new().expect("Vulkan 1.3 device should initialize on RTX 4060 Ti");
+        let buf_bytes = 4 * (1 << 20);
+        let full_range = [(0u64, buf_bytes)];
+        // 16 scattered 4 KiB 64 B-aligned dirty chunks (64 KiB total out of 4 MiB = 98.4% saved)
+        let dirty: Vec<(u64, u64)> = (0..16u64)
+            .map(|i| {
+                let off = i * 256 * 1024;
+                (off, off + 4096)
+            })
+            .collect();
+
+        let full = dev
+            .bench_coalesced_transfer(16, buf_bytes, &full_range, TransferRoute::ConventionalDirect)
+            .unwrap();
+        let copy_q = dev
+            .bench_coalesced_transfer(16, buf_bytes, &dirty, TransferRoute::AsyncCopyQueue)
+            .unwrap();
+        let rebar = dev
+            .bench_coalesced_transfer(16, buf_bytes, &dirty, TransferRoute::GpuUploadHeap)
+            .unwrap();
+
+        assert!(full.verified_exact);
+        assert!(copy_q.verified_exact);
+        assert!(rebar.verified_exact);
+        assert!(copy_q.pcie_bytes_saved_pct > 90.0);
+        assert!(rebar.pcie_bytes_saved_pct > 90.0);
+    }
+
+    #[test]
+    fn vulkan_decoupled_multiframe_ring_real_gpu() {
+        let dev = VulkanDevice::new().expect("Vulkan 1.3 device should initialize on RTX 4060 Ti");
+        let sync1 = dev.bench_decoupled_multiframe_ring(24, 1, 2 << 20).unwrap();
+        let ring3 = dev.bench_decoupled_multiframe_ring(24, 3, 2 << 20).unwrap();
+        assert!(sync1.verified_exact);
+        assert!(ring3.verified_exact);
+        assert!(ring3.dedicated_copy_queue);
+    }
+
+    #[test]
+    fn vulkan_phase_f4_3queue_async_detile_and_sparse_promote_real_gpu() {
+        let dev = VulkanDevice::new().expect("Vulkan 1.3 device should initialize on RTX 4060 Ti");
+        assert!(dev.dedicated_compute_queue());
+        let w = 512u32;
+        let h = 512u32;
+        let expected: Vec<u32> = (0..(w * h) as usize)
+            .map(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0x5A5A_A5A5)
+            .collect();
+        let mut tiled = vec![0u32; (w * h) as usize];
+        let tiles_x = (w / 8) as usize;
+        for y in 0..h as usize {
+            let (ty, ly) = (y >> 3, y & 7);
+            for x in 0..w as usize {
+                let (tx, lx) = (x >> 3, x & 7);
+                let m = (lx & 1)
+                    | ((ly & 1) << 1)
+                    | ((lx & 2) << 1)
+                    | ((ly & 2) << 2)
+                    | ((lx & 4) << 2)
+                    | ((ly & 4) << 3);
+                tiled[(ty * tiles_x + tx) * 64 + m] = expected[y * (w as usize) + x];
+            }
+        }
+        let rep = dev
+            .verify_f4_async_3queue_detile_and_sparse_promote(&tiled, &expected, w, h)
+            .unwrap();
+        assert!(rep.verified_exact);
+        assert!(rep.dedicated_dma_queue);
+        assert!(rep.dedicated_compute_queue);
+        assert!(rep.used_sync2);
+        assert!(rep.sparse_vram_saved_pct > 75.0);
     }
 }

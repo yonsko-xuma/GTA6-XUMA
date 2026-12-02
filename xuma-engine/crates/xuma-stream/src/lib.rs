@@ -15,13 +15,29 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const CACHE_MAGIC: &[u8; 8] = b"XUMAC001";
+
+fn read_and_verify_xtex(path: &Path) -> Option<Vec<u8>> {
+    let data = fs::read(path).ok()?;
+    if data.len() < 40 || &data[..8] != CACHE_MAGIC {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    let stored_hash = &data[8..40];
+    let payload = &data[40..];
+    let actual_hash = blake3::hash(payload);
+    if actual_hash.as_bytes() != stored_hash {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    Some(payload.to_vec())
+}
 
 #[derive(Debug, Error)]
 pub enum StreamError {
@@ -57,7 +73,8 @@ impl TextureKey {
 }
 
 /// L3 SSD Preprocessed Texture Cache (stores already-detiled bytes to skip repeat CPU detiling).
-/// Supports both synchronous `put()` and non-blocking `put_async()` via a dedicated background I/O thread.
+/// Supports non-blocking background writes (`put_async()`) and non-blocking NVMe-to-L2 prefetching
+/// (`prefetch_async()` / `poll_prefetched()`) via dedicated worker threads.
 pub struct SsdTextureCache {
     root: PathBuf,
     max_bytes: u64,
@@ -65,6 +82,9 @@ pub struct SsdTextureCache {
     lru: VecDeque<(TextureKey, u64)>,
     async_tx: Option<SyncSender<(PathBuf, Vec<u8>)>>,
     async_worker: Option<JoinHandle<()>>,
+    prefetch_req_tx: Option<SyncSender<(TextureKey, PathBuf)>>,
+    prefetch_res_rx: Receiver<(TextureKey, Option<Vec<u8>>)>,
+    prefetch_worker: Option<JoinHandle<()>>,
     pub hits: u64,
     pub misses: u64,
     pub bytes_saved_from_detile: u64,
@@ -72,6 +92,10 @@ pub struct SsdTextureCache {
 
 impl Drop for SsdTextureCache {
     fn drop(&mut self) {
+        self.prefetch_req_tx.take();
+        if let Some(h) = self.prefetch_worker.take() {
+            let _ = h.join();
+        }
         self.async_tx.take();
         if let Some(h) = self.async_worker.take() {
             let _ = h.join();
@@ -102,6 +126,14 @@ impl SsdTextureCache {
                 }
             }
         });
+        let (pre_tx, pre_rx) = mpsc::sync_channel::<(TextureKey, PathBuf)>(32);
+        let (done_tx, done_rx) = mpsc::channel::<(TextureKey, Option<Vec<u8>>)>();
+        let prefetch_worker = thread::spawn(move || {
+            while let Ok((key, path)) = pre_rx.recv() {
+                let verified = read_and_verify_xtex(&path);
+                let _ = done_tx.send((key, verified));
+            }
+        });
         Ok(Self {
             root,
             max_bytes: max_bytes.max(1 << 20),
@@ -109,10 +141,41 @@ impl SsdTextureCache {
             lru: VecDeque::new(),
             async_tx: Some(tx),
             async_worker: Some(worker),
+            prefetch_req_tx: Some(pre_tx),
+            prefetch_res_rx: done_rx,
+            prefetch_worker: Some(prefetch_worker),
             hits: 0,
             misses: 0,
             bytes_saved_from_detile: 0,
         })
+    }
+
+    /// Queues an asynchronous NVMe L3 read + `blake3` verification onto the background worker.
+    pub fn prefetch_async(&self, key: TextureKey) -> bool {
+        let Some(ref tx) = self.prefetch_req_tx else {
+            return false;
+        };
+        tx.try_send((key, self.entry_path(key))).is_ok()
+    }
+
+    /// Drains completed L3 prefetches without blocking the render/submission thread.
+    pub fn poll_prefetched(&mut self) -> Vec<(TextureKey, Vec<u8>)> {
+        let mut ready = Vec::new();
+        while let Ok((key, maybe_bytes)) = self.prefetch_res_rx.try_recv() {
+            match maybe_bytes {
+                Some(payload) => {
+                    self.hits += 1;
+                    self.bytes_saved_from_detile = self
+                        .bytes_saved_from_detile
+                        .saturating_add(payload.len() as u64);
+                    ready.push((key, payload));
+                }
+                None => {
+                    self.misses += 1;
+                }
+            }
+        }
+        ready
     }
 
     /// Non-blocking spill to L3 SSD cache on the dedicated background I/O thread (zero frame stall).
@@ -141,33 +204,15 @@ impl SsdTextureCache {
     /// Reads and verifies a preprocessed texture from L3 SSD cache.
     pub fn get(&mut self, key: TextureKey) -> Option<Vec<u8>> {
         let path = self.entry_path(key);
-        let data = match fs::read(&path) {
-            Ok(d) => d,
-            Err(_) => {
-                self.misses += 1;
-                return None;
-            }
+        let Some(payload) = read_and_verify_xtex(&path) else {
+            self.misses += 1;
+            return None;
         };
-        // Header: 8B magic + 32B blake3 checksum of payload
-        if data.len() < 40 || &data[..8] != CACHE_MAGIC {
-            self.misses += 1;
-            let _ = fs::remove_file(&path);
-            return None;
-        }
-        let stored_hash = &data[8..40];
-        let payload = &data[40..];
-        let actual_hash = blake3::hash(payload);
-        if actual_hash.as_bytes() != stored_hash {
-            self.misses += 1;
-            let _ = fs::remove_file(&path);
-            return None;
-        }
-
         self.hits += 1;
         self.bytes_saved_from_detile = self
             .bytes_saved_from_detile
             .saturating_add(payload.len() as u64);
-        Some(payload.to_vec())
+        Some(payload)
     }
 
     /// Atomically writes a detiled payload to L3 SSD cache, enforcing `max_bytes`.
@@ -399,6 +444,73 @@ impl MipmapStreamer {
     }
 }
 
+/// Lookup result across the L2 DDR5 -> L3 NVMe hierarchy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamLookup {
+    L2Hit(Vec<u8>),
+    L3HitPromotedToL2(Vec<u8>),
+    MissNeedsDetile,
+}
+
+/// Orchestrates L3 NVMe preprocessed cache (`XUMAC001`), L2 DDR5 staging cache, and `MipmapStreamer`.
+pub struct TieredTextureStreamer {
+    pub l3: SsdTextureCache,
+    pub l2: RamTextureCache,
+    pub mips: MipmapStreamer,
+}
+
+impl TieredTextureStreamer {
+    pub fn open(
+        ssd_dir: impl AsRef<Path>,
+        ssd_max_bytes: u64,
+        ram_max_bytes: u64,
+    ) -> Result<Self, StreamError> {
+        Ok(Self {
+            l3: SsdTextureCache::open(ssd_dir, ssd_max_bytes)?,
+            l2: RamTextureCache::new(ram_max_bytes),
+            mips: MipmapStreamer::default(),
+        })
+    }
+
+    pub fn request_prefetch_l3(&self, key: TextureKey) -> bool {
+        self.l3.prefetch_async(key)
+    }
+
+    pub fn drain_prefetched_into_l2(&mut self) -> usize {
+        let ready = self.l3.poll_prefetched();
+        let count = ready.len();
+        for (k, bytes) in ready {
+            self.l2.insert(k, bytes);
+        }
+        count
+    }
+
+    pub fn fetch(&mut self, key: TextureKey) -> StreamLookup {
+        if let Some(hit) = self.l2.get(key) {
+            return StreamLookup::L2Hit(hit.to_vec());
+        }
+        if let Some(l3_bytes) = self.l3.get(key) {
+            self.l2.insert(key, l3_bytes.clone());
+            return StreamLookup::L3HitPromotedToL2(l3_bytes);
+        }
+        StreamLookup::MissNeedsDetile
+    }
+
+    pub fn commit_detiled(&mut self, key: TextureKey, detiled_bytes: Vec<u8>) {
+        self.l2.insert(key, detiled_bytes.clone());
+        self.l3.put_async(key, detiled_bytes);
+    }
+
+    pub fn cache_hit_rate_pct(&self) -> f64 {
+        let total = self.l2.hits + self.l2.misses;
+        if total == 0 {
+            return 0.0;
+        }
+        let combined_hits = (self.l2.hits + self.l3.hits).min(total);
+        100.0 * (combined_hits as f64) / (total as f64)
+    }
+}
+
 /// Reference 2D 8x8 Morton micro-tile detiler (32-bit texels).
 /// Matches the exact bit-interleaving layout used by our Vulkan SPIR-V compute detile shader.
 pub fn detile_morton_8x8_u32(tiled: &[u32], width: u32, height: u32) -> Vec<u32> {
@@ -517,10 +629,47 @@ mod tests {
 
     #[test]
     fn morton_8x8_detile_roundtrip_is_exact() {
-        let linear: Vec<u32> = (0..(64 * 64)).map(|i| i as u32 * 0x9E37_79B9).collect();
+        let linear: Vec<u32> = (0..(64 * 64))
+            .map(|i| (i as u32).wrapping_mul(0x9E37_79B9))
+            .collect();
         let tiled = tile_morton_8x8_u32(&linear, 64, 64);
         assert_ne!(tiled, linear);
         let recovered = detile_morton_8x8_u32(&tiled, 64, 64);
         assert_eq!(recovered, linear);
+    }
+
+    #[test]
+    fn tiered_streamer_async_l3_prefetch_to_l2_and_zero_stall_spill() {
+        let dir = std::env::temp_dir().join(format!("xuma_tiered_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut streamer = TieredTextureStreamer::open(&dir, 8 << 20, 4 << 20).unwrap();
+
+        let payload = vec![0x7Cu8; 32 * 1024];
+        let key = TextureKey::compute(128, 128, 28, 0, &payload);
+        assert_eq!(streamer.fetch(key), StreamLookup::MissNeedsDetile);
+
+        streamer.l3.put(key, &payload).unwrap();
+        assert!(streamer.request_prefetch_l3(key));
+
+        let mut loaded = 0usize;
+        for _ in 0..100 {
+            loaded += streamer.drain_prefetched_into_l2();
+            if loaded > 0 {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(loaded, 1);
+        assert_eq!(streamer.fetch(key), StreamLookup::L2Hit(payload));
+
+        // Non-blocking spill via commit_detiled
+        let payload2 = vec![0x3Au8; 16 * 1024];
+        let key2 = TextureKey::compute(64, 64, 28, 0, &payload2);
+        streamer.commit_detiled(key2, payload2.clone());
+        assert_eq!(streamer.fetch(key2), StreamLookup::L2Hit(payload2));
+        assert!(streamer.cache_hit_rate_pct() > 0.0);
+
+        drop(streamer);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

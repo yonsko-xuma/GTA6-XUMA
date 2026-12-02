@@ -16,7 +16,7 @@ use crate::{
     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
     VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, VK_STRUCTURE_TYPE_SUBMIT_INFO,
-    VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, VK_SUCCESS, VkBuffer,
+    VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, VK_SUCCESS, VkBuffer, VkBufferCopy,
     VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo, VkCommandPool,
     VkCommandPoolCreateInfo, VkDevice, VkDeviceSize, VkResult, VkSemaphoreWaitInfo, VkSubmitInfo,
     VkTimelineSemaphoreSubmitInfo, VulkanDevice, load_dev_fn,
@@ -232,6 +232,21 @@ pub struct ComputeDetileResult {
     pub throughput_gb_s: f64,
     pub verified_exact: bool,
     pub stats: FrameTimeStats,
+}
+
+/// Telemetry from Phase F4 3-queue async pipeline:
+/// DMA Upload -> Dedicated Async Compute Detile -> DMA Readback + Sparse Mip-Tile Promotion (`sync2`).
+#[derive(Clone, Debug)]
+pub struct Async3QueueReport {
+    pub width: u32,
+    pub height: u32,
+    pub dedicated_dma_queue: bool,
+    pub dedicated_compute_queue: bool,
+    pub dedicated_sparse_queue: bool,
+    pub used_sync2: bool,
+    pub sparse_vram_saved_pct: f64,
+    pub total_ms: f64,
+    pub verified_exact: bool,
 }
 
 /// Emits a valid SPIR-V 1.3 compute shader (`LocalSize 8x8x1`) that performs
@@ -455,7 +470,8 @@ pub fn emit_morton_detile_spirv() -> Vec<u32> {
 }
 
 impl VulkanDevice {
-    /// Dispatches the SPIR-V 1.3 Morton 8x8 GPU detile compute shader on real Vulkan hardware,
+    /// Dispatches the SPIR-V 1.3 Morton 8x8 GPU detile compute shader on real Vulkan hardware
+    /// (on the dedicated Async Compute queue when exposed by the adapter),
     /// verifies byte-for-byte output against `expected_linear`, and returns real measured latency.
     pub fn bench_compute_detile(
         &self,
@@ -698,12 +714,12 @@ impl VulkanDevice {
         ];
         unsafe { update_ds(self.device, 2, writes.as_ptr(), 0, null()) };
 
-        // 7. Command pool + buffer + timeline semaphore
+        // 7. Command pool + buffer + timeline semaphore (dedicated compute queue)
         let cp_pool_ci = VkCommandPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             p_next: null(),
             flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-            queue_family_index: self.gfx_family,
+            queue_family_index: self.compute_family,
         };
         let mut cmd_pool: VkCommandPool = 0;
         unsafe { (self.fns.create_pool)(self.device, &cp_pool_ci, null(), &mut cmd_pool) };
@@ -778,7 +794,7 @@ impl VulkanDevice {
                 );
                 dispatch(cmd, gx, gy, 1);
                 (self.fns.end_cmd)(cmd);
-                let sres = (self.fns.queue_submit)(self.gfx_queue, 1, &submit, 0);
+                let sres = (self.fns.queue_submit)(self.compute_queue, 1, &submit, 0);
                 if sres != VK_SUCCESS {
                     return Err(HalError::Backend(format!("vkQueueSubmit compute: {sres}")));
                 }
@@ -851,6 +867,580 @@ impl VulkanDevice {
             throughput_gb_s,
             verified_exact,
             stats,
+        })
+    }
+
+    /// Executes an end-to-end Phase F4 multi-queue pipeline without host waits between stages:
+    /// 1. `dma_queue`: uploads Morton-tiled input from host staging into `LocalVram` (`sig=1`),
+    /// 2. `compute_queue`: waits `1`, dispatches SPIR-V 1.3 Morton 8x8 detiler into `LocalVram` (`sig=2`),
+    /// 3. `dma_queue`: waits `2`, copies detiled output to `HostReadback` (`sig=3`),
+    /// 4. Also verifies `verify_async_sparse_tile_promotion_with_sync2` and checks exact output bytes.
+    pub fn verify_f4_async_3queue_detile_and_sparse_promote(
+        &self,
+        tiled_input: &[u32],
+        expected_linear: &[u32],
+        width: u32,
+        height: u32,
+    ) -> Result<Async3QueueReport, HalError> {
+        let byte_len = (tiled_input.len() * 4) as u64;
+        if tiled_input.len() != expected_linear.len() || byte_len == 0 {
+            return Err(HalError::Backend("invalid detile buffer dimensions".to_string()));
+        }
+
+        let create_shader: PfnCreateShaderModule =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkCreateShaderModule") }?;
+        let destroy_shader: PfnDestroyShaderModule =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkDestroyShaderModule") }?;
+        let create_dsl: PfnCreateDescSetLayout = unsafe {
+            load_dev_fn(
+                self.get_dev_proc,
+                self.device,
+                c"vkCreateDescriptorSetLayout",
+            )
+        }?;
+        let destroy_dsl: PfnDestroyDescSetLayout = unsafe {
+            load_dev_fn(
+                self.get_dev_proc,
+                self.device,
+                c"vkDestroyDescriptorSetLayout",
+            )
+        }?;
+        let create_pl: PfnCreatePipelineLayout =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkCreatePipelineLayout") }?;
+        let destroy_pl: PfnDestroyPipelineLayout =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkDestroyPipelineLayout") }?;
+        let create_cp: PfnCreateComputePipelines =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkCreateComputePipelines") }?;
+        let destroy_pipe: PfnDestroyPipeline =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkDestroyPipeline") }?;
+        let create_dp: PfnCreateDescPool =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkCreateDescriptorPool") }?;
+        let destroy_dp: PfnDestroyDescPool =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkDestroyDescriptorPool") }?;
+        let alloc_ds: PfnAllocDescSets =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkAllocateDescriptorSets") }?;
+        let update_ds: PfnUpdateDescSets =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkUpdateDescriptorSets") }?;
+        let bind_pipe: PfnCmdBindPipeline =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkCmdBindPipeline") }?;
+        let bind_ds: PfnCmdBindDescSets =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkCmdBindDescriptorSets") }?;
+        let push_const: PfnCmdPushConstants =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkCmdPushConstants") }?;
+        let dispatch: PfnCmdDispatch =
+            unsafe { load_dev_fn(self.get_dev_proc, self.device, c"vkCmdDispatch") }?;
+
+        struct Guard<'a> {
+            dev: &'a VulkanDevice,
+            destroy_shader: PfnDestroyShaderModule,
+            destroy_dsl: PfnDestroyDescSetLayout,
+            destroy_pl: PfnDestroyPipelineLayout,
+            destroy_pipe: PfnDestroyPipeline,
+            destroy_dp: PfnDestroyDescPool,
+            shader: VkShaderModule,
+            dsl: VkDescriptorSetLayout,
+            pipe_layout: VkPipelineLayout,
+            pipeline: VkPipeline,
+            desc_pool: VkDescriptorPool,
+            dma_pool: VkCommandPool,
+            cmp_pool: VkCommandPool,
+            sem: u64,
+            stage: Option<crate::VkBufferAlloc>,
+            src_dev: Option<crate::VkBufferAlloc>,
+            dst_dev: Option<crate::VkBufferAlloc>,
+            readback: Option<crate::VkBufferAlloc>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if self.sem != 0 {
+                        (self.dev.fns.destroy_sem)(self.dev.device, self.sem, null());
+                    }
+                    if self.cmp_pool != 0 {
+                        (self.dev.fns.destroy_pool)(self.dev.device, self.cmp_pool, null());
+                    }
+                    if self.dma_pool != 0 {
+                        (self.dev.fns.destroy_pool)(self.dev.device, self.dma_pool, null());
+                    }
+                    if self.desc_pool != 0 {
+                        (self.destroy_dp)(self.dev.device, self.desc_pool, null());
+                    }
+                    for b in [
+                        self.readback.take(),
+                        self.dst_dev.take(),
+                        self.src_dev.take(),
+                        self.stage.take(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        (self.dev.fns.destroy_buffer)(self.dev.device, b.buffer, null());
+                        (self.dev.fns.free_mem)(self.dev.device, b.memory, null());
+                    }
+                    if self.pipeline != 0 {
+                        (self.destroy_pipe)(self.dev.device, self.pipeline, null());
+                    }
+                    if self.pipe_layout != 0 {
+                        (self.destroy_pl)(self.dev.device, self.pipe_layout, null());
+                    }
+                    if self.dsl != 0 {
+                        (self.destroy_dsl)(self.dev.device, self.dsl, null());
+                    }
+                    if self.shader != 0 {
+                        (self.destroy_shader)(self.dev.device, self.shader, null());
+                    }
+                }
+            }
+        }
+
+        let mut g = Guard {
+            dev: self,
+            destroy_shader,
+            destroy_dsl,
+            destroy_pl,
+            destroy_pipe,
+            destroy_dp,
+            shader: 0,
+            dsl: 0,
+            pipe_layout: 0,
+            pipeline: 0,
+            desc_pool: 0,
+            dma_pool: 0,
+            cmp_pool: 0,
+            sem: 0,
+            stage: None,
+            src_dev: None,
+            dst_dev: None,
+            readback: None,
+        };
+
+        let spirv = emit_morton_detile_spirv();
+        let res = unsafe {
+            create_shader(
+                self.device,
+                &VkShaderModuleCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    code_size: spirv.len() * 4,
+                    p_code: spirv.as_ptr(),
+                },
+                null(),
+                &mut g.shader,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkCreateShaderModule: {res}")));
+        }
+
+        let bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: null(),
+            },
+        ];
+        let res = unsafe {
+            create_dsl(
+                self.device,
+                &VkDescriptorSetLayoutCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    binding_count: 2,
+                    p_bindings: bindings.as_ptr(),
+                },
+                null(),
+                &mut g.dsl,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkCreateDescriptorSetLayout: {res}")));
+        }
+
+        let pc_range = VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            offset: 0,
+            size: 8,
+        };
+        let res = unsafe {
+            create_pl(
+                self.device,
+                &VkPipelineLayoutCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    set_layout_count: 1,
+                    p_set_layouts: &g.dsl,
+                    push_constant_range_count: 1,
+                    p_push_constant_ranges: &pc_range,
+                },
+                null(),
+                &mut g.pipe_layout,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkCreatePipelineLayout: {res}")));
+        }
+
+        let cp_ci = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: g.shader,
+                p_name: c"main".as_ptr(),
+                p_specialization_info: null(),
+            },
+            layout: g.pipe_layout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let res = unsafe { create_cp(self.device, 0, 1, &cp_ci, null(), &mut g.pipeline) };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkCreateComputePipelines: {res}")));
+        }
+
+        let stage = self.alloc_raw_buffer(byte_len, MemoryTier::HostStaging)?;
+        let src_dev = self.alloc_raw_buffer(byte_len, MemoryTier::LocalVram)?;
+        let dst_dev = self.alloc_raw_buffer(byte_len, MemoryTier::LocalVram)?;
+        let readback = self.alloc_raw_buffer(byte_len, MemoryTier::HostReadback)?;
+
+        let mut sp: *mut c_void = null_mut();
+        unsafe {
+            (self.fns.map_mem)(self.device, stage.memory, 0, byte_len, 0, &mut sp);
+            std::ptr::copy_nonoverlapping(
+                tiled_input.as_ptr().cast::<u8>(),
+                sp.cast::<u8>(),
+                byte_len as usize,
+            );
+            (self.fns.unmap_mem)(self.device, stage.memory);
+        }
+
+        let src_buf = src_dev.buffer;
+        let dst_buf = dst_dev.buffer;
+        let stage_buf = stage.buffer;
+        let rb_buf = readback.buffer;
+        let rb_mem = readback.memory;
+        g.stage = Some(stage);
+        g.src_dev = Some(src_dev);
+        g.dst_dev = Some(dst_dev);
+        g.readback = Some(readback);
+
+        let pool_size = VkDescriptorPoolSize {
+            ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 2,
+        };
+        let res = unsafe {
+            create_dp(
+                self.device,
+                &VkDescriptorPoolCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: 0,
+                    max_sets: 1,
+                    pool_size_count: 1,
+                    p_pool_sizes: &pool_size,
+                },
+                null(),
+                &mut g.desc_pool,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkCreateDescriptorPool: {res}")));
+        }
+        let mut desc_set: VkDescriptorSet = 0;
+        let res = unsafe {
+            alloc_ds(
+                self.device,
+                &VkDescriptorSetAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    p_next: null(),
+                    descriptor_pool: g.desc_pool,
+                    descriptor_set_count: 1,
+                    p_set_layouts: &g.dsl,
+                },
+                &mut desc_set,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkAllocateDescriptorSets: {res}")));
+        }
+        let src_info = VkDescriptorBufferInfo {
+            buffer: src_buf,
+            offset: 0,
+            range: byte_len,
+        };
+        let dst_info = VkDescriptorBufferInfo {
+            buffer: dst_buf,
+            offset: 0,
+            range: byte_len,
+        };
+        let writes = [
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: null(),
+                dst_set: desc_set,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: null(),
+                p_buffer_info: &src_info,
+                p_texel_buffer_view: null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: null(),
+                dst_set: desc_set,
+                dst_binding: 1,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: null(),
+                p_buffer_info: &dst_info,
+                p_texel_buffer_view: null(),
+            },
+        ];
+        unsafe { update_ds(self.device, 2, writes.as_ptr(), 0, null()) };
+
+        g.sem = self.create_timeline_semaphore(0)?;
+        let res = unsafe {
+            (self.fns.create_pool)(
+                self.device,
+                &VkCommandPoolCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                    queue_family_index: self.dma_family,
+                },
+                null(),
+                &mut g.dma_pool,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkCreateCommandPool(DMA): {res}")));
+        }
+        let res = unsafe {
+            (self.fns.create_pool)(
+                self.device,
+                &VkCommandPoolCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                    p_next: null(),
+                    flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                    queue_family_index: self.compute_family,
+                },
+                null(),
+                &mut g.cmp_pool,
+            )
+        };
+        if res != VK_SUCCESS {
+            return Err(HalError::Backend(format!("vkCreateCommandPool(CMP): {res}")));
+        }
+
+        let mut dma_cmds: [VkCommandBuffer; 2] = [null_mut(); 2];
+        let mut cmp_cmd: VkCommandBuffer = null_mut();
+        unsafe {
+            (self.fns.alloc_cmds)(
+                self.device,
+                &VkCommandBufferAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    p_next: null(),
+                    command_pool: g.dma_pool,
+                    level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                    command_buffer_count: 2,
+                },
+                dma_cmds.as_mut_ptr(),
+            );
+            (self.fns.alloc_cmds)(
+                self.device,
+                &VkCommandBufferAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    p_next: null(),
+                    command_pool: g.cmp_pool,
+                    level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                    command_buffer_count: 1,
+                },
+                &mut cmp_cmd,
+            );
+        }
+
+        let begin_ci = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: null(),
+        };
+        let copy_region = VkBufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: byte_len,
+        };
+        let dims = [width, height];
+        let gx = width.div_ceil(8);
+        let gy = height.div_ceil(8);
+
+        let t0 = Instant::now();
+        // Stage 1 (DMA queue): HostStaging -> LocalVram src_dev, signal timeline = 1
+        let sig1 = 1u64;
+        let tl1 = VkTimelineSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            p_next: null(),
+            wait_semaphore_value_count: 0,
+            p_wait_semaphore_values: null(),
+            signal_semaphore_value_count: 1,
+            p_signal_semaphore_values: &sig1,
+        };
+        let si1 = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: (&raw const tl1).cast(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: null(),
+            p_wait_dst_stage_mask: null(),
+            command_buffer_count: 1,
+            p_command_buffers: &dma_cmds[0],
+            signal_semaphore_count: 1,
+            p_signal_semaphores: &g.sem,
+        };
+        unsafe {
+            (self.fns.begin_cmd)(dma_cmds[0], &begin_ci);
+            (self.fns.cmd_copy)(dma_cmds[0], stage_buf, src_buf, 1, &copy_region);
+            (self.fns.end_cmd)(dma_cmds[0]);
+            let s1 = (self.fns.queue_submit)(self.dma_queue, 1, &si1, 0);
+            if s1 != VK_SUCCESS {
+                return Err(HalError::Backend(format!("vkQueueSubmit(DMA upload): {s1}")));
+            }
+        }
+
+        // Stage 2 (Compute queue): wait 1, run SPIR-V detile src_dev -> dst_dev, signal 2
+        let wait1 = 1u64;
+        let sig2 = 2u64;
+        let wait_stage_cmp = 0x0000_0800u32; // VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+        let tl2 = VkTimelineSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            p_next: null(),
+            wait_semaphore_value_count: 1,
+            p_wait_semaphore_values: &wait1,
+            signal_semaphore_value_count: 1,
+            p_signal_semaphore_values: &sig2,
+        };
+        let si2 = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: (&raw const tl2).cast(),
+            wait_semaphore_count: 1,
+            p_wait_semaphores: &g.sem,
+            p_wait_dst_stage_mask: &wait_stage_cmp,
+            command_buffer_count: 1,
+            p_command_buffers: &cmp_cmd,
+            signal_semaphore_count: 1,
+            p_signal_semaphores: &g.sem,
+        };
+        unsafe {
+            (self.fns.begin_cmd)(cmp_cmd, &begin_ci);
+            bind_pipe(cmp_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.pipeline);
+            bind_ds(
+                cmp_cmd,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                g.pipe_layout,
+                0,
+                1,
+                &desc_set,
+                0,
+                null(),
+            );
+            push_const(
+                cmp_cmd,
+                g.pipe_layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                8,
+                dims.as_ptr().cast(),
+            );
+            dispatch(cmp_cmd, gx, gy, 1);
+            (self.fns.end_cmd)(cmp_cmd);
+            let s2 = (self.fns.queue_submit)(self.compute_queue, 1, &si2, 0);
+            if s2 != VK_SUCCESS {
+                let _ = self.wait_timeline_semaphore(g.sem, sig1, 5_000_000_000);
+                return Err(HalError::Backend(format!("vkQueueSubmit(Compute detile): {s2}")));
+            }
+        }
+
+        // Stage 3 (DMA queue): wait 2, copy dst_dev -> HostReadback, signal 3
+        let wait2 = 2u64;
+        let sig3 = 3u64;
+        let wait_stage_xfer = 0x0000_1000u32; // VK_PIPELINE_STAGE_TRANSFER_BIT
+        let tl3 = VkTimelineSemaphoreSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            p_next: null(),
+            wait_semaphore_value_count: 1,
+            p_wait_semaphore_values: &wait2,
+            signal_semaphore_value_count: 1,
+            p_signal_semaphore_values: &sig3,
+        };
+        let si3 = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: (&raw const tl3).cast(),
+            wait_semaphore_count: 1,
+            p_wait_semaphores: &g.sem,
+            p_wait_dst_stage_mask: &wait_stage_xfer,
+            command_buffer_count: 1,
+            p_command_buffers: &dma_cmds[1],
+            signal_semaphore_count: 1,
+            p_signal_semaphores: &g.sem,
+        };
+        unsafe {
+            (self.fns.begin_cmd)(dma_cmds[1], &begin_ci);
+            (self.fns.cmd_copy)(dma_cmds[1], dst_buf, rb_buf, 1, &copy_region);
+            (self.fns.end_cmd)(dma_cmds[1]);
+            let s3 = (self.fns.queue_submit)(self.dma_queue, 1, &si3, 0);
+            if s3 != VK_SUCCESS {
+                let _ = self.wait_timeline_semaphore(g.sem, sig2, 5_000_000_000);
+                return Err(HalError::Backend(format!("vkQueueSubmit(DMA readback): {s3}")));
+            }
+        }
+
+        // Concurrent sparse tile promote + sync2 validation while GPU queues execute the detile chain.
+        let sparse_rep = self.verify_async_sparse_tile_promotion_with_sync2(2048, 2048, 12)?;
+
+        self.wait_timeline_semaphore(g.sem, sig3, 5_000_000_000)?;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut rb_ptr: *mut c_void = null_mut();
+        let mut actual = vec![0u32; expected_linear.len()];
+        unsafe {
+            (self.fns.map_mem)(self.device, rb_mem, 0, byte_len, 0, &mut rb_ptr);
+            std::ptr::copy_nonoverlapping(
+                rb_ptr.cast::<u8>(),
+                actual.as_mut_ptr().cast::<u8>(),
+                byte_len as usize,
+            );
+            (self.fns.unmap_mem)(self.device, rb_mem);
+        }
+        let verified_exact = actual == expected_linear;
+
+        Ok(Async3QueueReport {
+            width,
+            height,
+            dedicated_dma_queue: self.dedicated_dma_queue(),
+            dedicated_compute_queue: self.dedicated_compute_queue(),
+            dedicated_sparse_queue: sparse_rep.dedicated_sparse_queue,
+            used_sync2: sparse_rep.used_sync2_barrier,
+            sparse_vram_saved_pct: sparse_rep.vram_saved_pct,
+            total_ms,
+            verified_exact,
         })
     }
 }
